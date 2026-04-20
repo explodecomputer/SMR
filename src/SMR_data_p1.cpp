@@ -1,0 +1,5700 @@
+//
+//  SMR_data_p1.cpp
+//  SMR_CPP
+//
+//  Created by Futao Zhang on 10/03/2016.
+//  Copyright (c) 2016 Futao Zhang. All rights reserved.
+//
+
+#include "SMR_data_p1.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <iostream>
+#include <istream>
+
+#include "CommFunc.hpp"
+#include "StatFunc.hpp"
+#include "StrFunc.hpp"
+#include "error_codes.hpp"
+#include "mmap_read.hpp"
+#include "perf_timer.hpp"
+
+using namespace CommFunc;
+using namespace StatFunc;
+using namespace StrFunc;
+
+namespace SMRDATA {
+void get_top_sets(eqtlInfo* eqtlinfo, std::vector<std::string>& prbIds, std::vector<float>& beta,
+                  std::vector<float>& se, std::vector<std::string>& rs, float thres) {
+  if (eqtlinfo->_rowid.empty()) {
+    for (int i = 0; i < eqtlinfo->_include.size(); i++) {
+      std::string probeId = eqtlinfo->_epi_prbID[eqtlinfo->_include[i]];
+      int probechr = eqtlinfo->_epi_chr[eqtlinfo->_include[i]];
+      double top_zsqr = 0, top_beta = 0, top_se = 0;
+      std::string snprs = "";
+      for (int j = 0; j < eqtlinfo->_esi_include.size(); j++) {
+        if (fabs(eqtlinfo->_sexz[eqtlinfo->_include[i]][eqtlinfo->_esi_include[j]] + 9) > 1e-6) {
+          int snpchr = eqtlinfo->_esi_chr[eqtlinfo->_esi_include[j]];
+          std::string rstmp = eqtlinfo->_esi_rs[eqtlinfo->_esi_include[j]];
+          if (snpchr == probechr) {
+            float bxz = eqtlinfo->_bxz[eqtlinfo->_include[i]][eqtlinfo->_esi_include[j]];
+            float sexz = eqtlinfo->_sexz[eqtlinfo->_include[i]][eqtlinfo->_esi_include[j]];
+            float zxz = bxz / sexz;
+            zxz *= zxz;
+            if (zxz - top_zsqr > 1e-8) {
+              top_zsqr = zxz;
+              top_beta = bxz;
+              top_se = sexz;
+              snprs = rstmp;
+            }
+          }
+        }
+      }
+      double pval = pchisq(top_zsqr, 1);
+      if (pval < thres) {
+        prbIds.push_back(probeId);
+        beta.push_back(top_beta);
+        se.push_back(top_se);
+        rs.push_back(snprs);
+      }
+    }
+
+  } else {
+    for (int i = 0; i < eqtlinfo->_include.size(); i++) {
+      std::string probeId = eqtlinfo->_epi_prbID[eqtlinfo->_include[i]];
+      int probechr = eqtlinfo->_epi_chr[eqtlinfo->_include[i]];
+      double top_zsqr = 0, top_beta = 0, top_se = 0;
+      std::string snprs = "";
+
+      std::uint64_t beta_start = eqtlinfo->_cols[eqtlinfo->_include[i] << 1];
+      std::uint64_t se_start = eqtlinfo->_cols[1 + (eqtlinfo->_include[i] << 1)];
+      std::uint64_t numsnps = se_start - beta_start;
+      for (int j = 0; j < numsnps; j++) {
+        int ge_rowid = eqtlinfo->_rowid[beta_start + j];
+        int snpchr = eqtlinfo->_esi_chr[ge_rowid];
+        std::string snptmp = eqtlinfo->_esi_rs[ge_rowid];
+        if (snpchr == probechr) {
+          float bxz = eqtlinfo->_val[beta_start + j];
+          float sexz = eqtlinfo->_val[se_start + j];
+          float zxz = bxz / sexz;
+          zxz *= zxz;
+          if (zxz - top_zsqr > 1e-8) {
+            top_zsqr = zxz;
+            top_beta = bxz;
+            top_se = sexz;
+            snprs = snptmp;
+          }
+        }
+      }
+
+      double pval = pchisq(top_zsqr, 1);
+      if (pval < thres) {
+        prbIds.push_back(probeId);
+        beta.push_back(top_beta);
+        se.push_back(top_se);
+        rs.push_back(snprs);
+      }
+    }
+  }
+}
+
+void get_thres_sets(eqtlInfo* eqtlinfo, std::vector<std::string>& prbIds, std::vector<float>& beta,
+                    std::vector<float>& se, std::vector<std::string>& rs, float thres) {
+  if (eqtlinfo->_rowid.empty()) {
+    for (int i = 0; i < eqtlinfo->_include.size(); i++) {
+      std::string probeId = eqtlinfo->_epi_prbID[eqtlinfo->_include[i]];
+      int probechr = eqtlinfo->_epi_chr[eqtlinfo->_include[i]];
+      for (int j = 0; j < eqtlinfo->_esi_include.size(); j++) {
+        if (fabs(eqtlinfo->_sexz[eqtlinfo->_include[i]][eqtlinfo->_esi_include[j]] + 9) > 1e-6) {
+          int snpchr = eqtlinfo->_esi_chr[eqtlinfo->_esi_include[j]];
+          std::string rstmp = eqtlinfo->_esi_rs[eqtlinfo->_esi_include[j]];
+          if (snpchr == probechr) {
+            float bxz = eqtlinfo->_bxz[eqtlinfo->_include[i]][eqtlinfo->_esi_include[j]];
+            float sexz = eqtlinfo->_sexz[eqtlinfo->_include[i]][eqtlinfo->_esi_include[j]];
+            float zxz = bxz / sexz;
+            zxz *= zxz;
+            double pval = pchisq(zxz, 1);
+            if (pval < thres) {
+              prbIds.push_back(probeId);
+              beta.push_back(bxz);
+              se.push_back(sexz);
+              rs.push_back(rstmp);
+            }
+          }
+        }
+      }
+    }
+
+  } else {
+    for (int i = 0; i < eqtlinfo->_include.size(); i++) {
+      std::string probeId = eqtlinfo->_epi_prbID[eqtlinfo->_include[i]];
+      int probechr = eqtlinfo->_epi_chr[eqtlinfo->_include[i]];
+
+      std::uint64_t beta_start = eqtlinfo->_cols[eqtlinfo->_include[i] << 1];
+      std::uint64_t se_start = eqtlinfo->_cols[1 + (eqtlinfo->_include[i] << 1)];
+      std::uint64_t numsnps = se_start - beta_start;
+      for (int j = 0; j < numsnps; j++) {
+        int ge_rowid = eqtlinfo->_rowid[beta_start + j];
+        int snpchr = eqtlinfo->_esi_chr[ge_rowid];
+        std::string snptmp = eqtlinfo->_esi_rs[ge_rowid];
+        if (snpchr == probechr) {
+          float bxz = eqtlinfo->_val[beta_start + j];
+          float sexz = eqtlinfo->_val[se_start + j];
+          float zxz = bxz / sexz;
+          zxz *= zxz;
+          double pval = pchisq(zxz, 1);
+          if (pval < thres) {
+            prbIds.push_back(probeId);
+            beta.push_back(bxz);
+            se.push_back(sexz);
+            rs.push_back(snptmp);
+          }
+        }
+      }
+    }
+  }
+}
+
+long est_n(std::vector<float>& beta, std::vector<float>& se) {
+  long n;
+  VectorXd Y(se.size());
+  MatrixXd X(beta.size(), 2);
+  for (int i = 0; i < se.size(); i++) {
+    Y(i) = se[i] * se[i];
+    X(i, 0) = 1.0;
+    X(i, 1) = beta[i] * beta[i] - Y(i);
+  }
+
+  MatrixXd XtX_i = (X.transpose() * X).inverse();
+  VectorXd w_hat = XtX_i * X.transpose() * Y;
+  n = -1 / w_hat[1];
+  return n;
+}
+void est_effect_splsize(char* eqtlsmaslstName, char* eqtlFileName, char* snplstName, char* problstName,
+                        char* snplst2exclde, char* problst2exclde, float thres) {
+  std::vector<std::string> prbIds;
+  std::vector<float> beta;
+  std::vector<float> se;
+  std::vector<std::string> rs;
+
+  std::vector<std::string> smasNames;
+  if (eqtlsmaslstName != nullptr) {
+    read_smaslist(smasNames, std::string(eqtlsmaslstName));
+    if (smasNames.size() == 0) throw("No eqtl summary file list in [ " + std::string(eqtlsmaslstName) + " ]");
+    for (int ii = 0; ii < smasNames.size(); ii++) {
+      eqtlInfo eqtlinfo;
+      read_esifile(&eqtlinfo, smasNames[ii] + ".esi");
+      if (snplstName != nullptr) extract_eqtl_snp(&eqtlinfo, snplstName);
+      if (snplst2exclde != nullptr) exclude_eqtl_snp(&eqtlinfo, snplst2exclde);
+      read_epifile(&eqtlinfo, smasNames[ii] + ".epi");
+      if (problstName != nullptr) extract_prob(&eqtlinfo, problstName);
+      if (problst2exclde != nullptr) exclude_prob(&eqtlinfo, problst2exclde);
+      read_besdfile(&eqtlinfo, smasNames[ii] + ".besd");
+      if (eqtlinfo._rowid.empty() && eqtlinfo._bxz.empty()) {
+        printf("No data included from %s in the analysis.\n", smasNames[ii].c_str());
+        exit(EXIT_FAILURE);
+      }
+      // get_top_sets(&eqtlinfo,prbIds,beta,se,rs,thres);
+      get_thres_sets(&eqtlinfo, prbIds, beta, se, rs, thres);
+    }
+
+  } else if (eqtlFileName != nullptr) {
+    eqtlInfo eqtlinfo;
+    read_esifile(&eqtlinfo, std::string(eqtlFileName) + ".esi");
+    if (snplstName != nullptr) extract_eqtl_snp(&eqtlinfo, snplstName);
+    if (snplst2exclde != nullptr) exclude_eqtl_snp(&eqtlinfo, snplst2exclde);
+    read_epifile(&eqtlinfo, std::string(eqtlFileName) + ".epi");
+    if (problstName != nullptr) extract_prob(&eqtlinfo, problstName);
+    if (problst2exclde != nullptr) exclude_prob(&eqtlinfo, problst2exclde);
+    read_besdfile(&eqtlinfo, std::string(eqtlFileName) + ".besd");
+    if (eqtlinfo._rowid.empty() && eqtlinfo._bxz.empty()) {
+      printf("No data included from %s in the analysis.\n", eqtlFileName);
+      exit(EXIT_FAILURE);
+    }
+    // get_top_sets(&eqtlinfo,prbIds,beta,se,rs,thres);
+    get_thres_sets(&eqtlinfo, prbIds, beta, se, rs, thres);
+
+  } else {
+    throw(
+        "Error: please input eQTL summary data files list or eQTL summary data by the flag --beqtl-summaries or "
+        "--beqtl-summary.");
+  }
+
+  std::cout << prbIds.size() << " eQTLs are inluded to estimate the effective population size." << std::endl;
+  ///////
+
+  std::string tstfile = "tst.top.bse.txt";
+  std::ofstream tst(tstfile.c_str());
+  if (!tst) throw("Error: can not open the fam file " + tstfile + " to save!");
+
+  tst << "Probe" << '\t' << "SNP" << '\t' << "b" << '\t' << "se" << '\n';
+
+  for (int i = 0; i < beta.size(); i++) {
+    tst << prbIds[i] << '\t' << rs[i] << '\t' << beta[i] << '\t' << se[i] << '\n';
+  }
+
+  tst.close();
+
+  //////
+
+  long n = est_n(beta, se);
+  std::cout << "The estimated effective population size is: " << n << std::endl;
+}
+
+void read_esmr(eSMRrlt* erlt, std::string smrFileName) {
+  std::cout << "Reading SMR result information from [" + smrFileName + "]." << std::endl;
+
+  std::ifstream flptr;
+  flptr.open(smrFileName.c_str());
+  if (!flptr) throw("Error: can not open the file [" + smrFileName + "] to read.");
+
+  char tbuf[MAX_LINE_SIZE];
+  int lineNum(0);
+
+  flptr.getline(tbuf, MAX_LINE_SIZE);  // the header
+  while (!flptr.eof()) {
+    std::string tmpStr;
+    flptr.getline(tbuf, MAX_LINE_SIZE);
+    if (tbuf[0] != '\0') {
+      std::istringstream iss(tbuf);
+      iss >> tmpStr;
+      erlt->_Expo_id.push_back(tmpStr);
+      iss >> tmpStr;
+      erlt->_Expo_chr.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_Expo_gene.push_back(tmpStr);
+      iss >> tmpStr;
+      erlt->_Expo_bp.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_Outco_id.push_back(tmpStr);
+      iss >> tmpStr;
+      erlt->_Outco_chr.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_Outco_gene.push_back(tmpStr);
+      iss >> tmpStr;
+      erlt->_Outco_bp.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_snp_rs.push_back(tmpStr);
+      iss >> tmpStr;
+      erlt->_snp_chr.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_snp_bp.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;
+      to_upper(tmpStr);
+      erlt->_snp_a1.push_back(tmpStr.c_str());
+      iss >> tmpStr;
+      to_upper(tmpStr);
+      erlt->_snp_a2.push_back(tmpStr.c_str());
+      iss >> tmpStr;
+      erlt->_snp_frq.push_back(atof(tmpStr.c_str()));
+      iss >> tmpStr;  // b_outcome
+      iss >> tmpStr;  // se_outcome
+      iss >> tmpStr;  // p_outcome
+      iss >> tmpStr;  // b_exposure
+      iss >> tmpStr;  // se_exposure
+      iss >> tmpStr;  // p_exposure
+      iss >> tmpStr;
+      erlt->_b.push_back(atof(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_se.push_back(atof(tmpStr.c_str()));
+      iss >> tmpStr;
+      erlt->_p_smr.push_back(atof(tmpStr.c_str()));
+      iss >> tmpStr;
+      if (!tmpStr.compare("NA")) erlt->_p_heidi.push_back(-9);
+      else erlt->_p_heidi.push_back(atof(tmpStr.c_str()));
+      iss >> tmpStr;
+      if (!tmpStr.compare("NA")) erlt->_nsnp.push_back(-9);
+      else erlt->_nsnp.push_back(atoi(tmpStr.c_str()));
+      erlt->_include.push_back(lineNum);
+      lineNum++;
+    }
+  }
+  erlt->lineNum = lineNum;
+  flptr.close();
+  std::cout << lineNum << " SNPs summary info to be included from [" + smrFileName + "]." << std::endl;
+}
+
+void read_probevarfile(eqtlInfo* eqtlinfo, std::string vpFileName) {
+  std::cout << "Reading variance information from [" + vpFileName + "]." << std::endl;
+
+  std::ifstream flptr;
+  flptr.open(vpFileName.c_str());
+  if (!flptr) throw("Error: can not open the file [" + vpFileName + "] to read.");
+
+  char tbuf[MAX_LINE_SIZE];
+  int lineNum(0);
+  std::vector<std::string> tmp_prbid;
+  std::vector<double> tmp_var;
+
+  while (!flptr.eof()) {
+    std::string tmpStr;
+    flptr.getline(tbuf, MAX_LINE_SIZE);
+    if (tbuf[0] != '\0') {
+      std::istringstream iss(tbuf);
+      iss >> tmpStr;
+      tmp_prbid.push_back(tmpStr.c_str());
+      iss >> tmpStr;
+      tmp_var.push_back(atof(tmpStr.c_str()));
+      lineNum++;
+    }
+  }
+  flptr.close();
+
+  eqtlinfo->_epi_var.resize(eqtlinfo->_epi_prbID.size());
+  std::vector<int> idx;
+  match_only(eqtlinfo->_epi_prbID, tmp_prbid, idx);
+  if (idx.size() != eqtlinfo->_epi_prbID.size()) {
+    std::cout << "Some Probes in summary data are not in variance data!" << std::endl;
+    exit(1);
+  }
+  for (int i = 0; i < idx.size(); i++) {
+    eqtlinfo->_epi_var[i] = tmp_var[idx[i]];
+  }
+
+  std::cout << idx.size() << " probes variance info to be included from [" + vpFileName + "]." << std::endl;
+}
+
+void make_cojo(char* outFileName, char* eqtlFileName, char* snplstName, char* snplst2exclde, char* problstName,
+               char* problst2exclde, char* genelistName, bool bFlag) {
+  eqtlInfo eqtlinfo;
+  std::cout << std::endl << "Reading eQTL summary data..." << std::endl;
+  if (eqtlFileName != nullptr) {
+    read_esifile(&eqtlinfo, std::string(eqtlFileName) + ".esi");
+    if (snplstName != nullptr) extract_eqtl_snp(&eqtlinfo, snplstName);
+    if (snplst2exclde != nullptr) exclude_eqtl_snp(&eqtlinfo, snplst2exclde);
+    read_epifile(&eqtlinfo, std::string(eqtlFileName) + ".epi");
+    if (problstName != nullptr) extract_prob(&eqtlinfo, problstName);
+    if (genelistName != nullptr) extract_prob_by_gene(&eqtlinfo, genelistName);
+    if (problst2exclde != nullptr) exclude_prob(&eqtlinfo, problst2exclde);
+    read_besdfile(&eqtlinfo, std::string(eqtlFileName) + ".besd");
+    if (eqtlinfo._rowid.empty() && eqtlinfo._bxz.empty()) {
+      printf("No data included from %s in the analysis.\n", eqtlFileName);
+      exit(EXIT_FAILURE);
+    }
+
+  } else
+    throw("Error: please input the eQTL summary information for the eQTL data files by the option --beqtl-summary.");
+
+  std::vector<int> out_esi_id;
+  std::vector<int> out_epi_id;
+  std::vector<float> out_beta;
+  std::vector<float> out_se;
+  std::vector<double> out_pval;
+  if (eqtlinfo._valNum == 0) {
+    for (std::uint32_t i = 0; i < eqtlinfo._probNum; i++) {
+      for (std::uint32_t j = 0; j < eqtlinfo._snpNum; j++) {
+        double beta = eqtlinfo._bxz[i][j];
+        double se = eqtlinfo._sexz[i][j];
+        if (fabs(se + 9) < 1e-6) continue;
+        double zsxz = beta / se;
+        double pxz = pchisq(zsxz * zsxz, 1);
+        out_esi_id.push_back(j);
+        out_epi_id.push_back(i);
+        out_beta.push_back(beta);
+        out_se.push_back(se);
+        out_pval.push_back(pxz);
+      }
+    }
+  } else {
+    if (eqtlinfo._val.size() == 0) {
+      throw("Error: No data extracted from the input, please check.");
+    }
+
+    for (std::uint32_t i = 0; i < eqtlinfo._probNum; i++) {
+      std::uint64_t proid = eqtlinfo._include[i];
+      std::uint64_t pos = eqtlinfo._cols[proid << 1];
+      std::uint64_t pos1 = eqtlinfo._cols[(proid << 1) + 1];
+      std::uint64_t num = pos1 - pos;
+      for (int j = 0; j < num; j++) {
+        double beta = eqtlinfo._val[pos + j];
+        double se = eqtlinfo._val[pos + j + num];
+        double zsxz = beta / se;
+        double pxz = pchisq(zsxz * zsxz, 1);
+
+        out_esi_id.push_back(eqtlinfo._rowid[pos + j]);
+        out_epi_id.push_back(i);
+        out_beta.push_back(beta);
+        out_se.push_back(se);
+        out_pval.push_back(pxz);
+      }
+    }
+  }
+
+  std::string smrfile = std::string(outFileName) + ".raw";
+  std::ofstream smr(smrfile.c_str());
+  if (!smr) throw("Error: can not open the fam file " + smrfile + " to save!");
+
+  smr << "ProbeID" << '\t' << "SNP" << '\t' << "Chr" << '\t' << "A1" << '\t' << "A2" << '\t' << "b" << '\t' << "SE"
+      << '\t' << "p" << '\n';
+
+  for (int i = 0; i < out_esi_id.size(); i++) {
+    smr << eqtlinfo._epi_prbID[out_epi_id[i]] << '\t' << eqtlinfo._esi_rs[out_esi_id[i]] << '\t'
+        << eqtlinfo._esi_chr[out_esi_id[i]] << '\t' << eqtlinfo._esi_allele1[out_esi_id[i]] << '\t'
+        << eqtlinfo._esi_allele2[out_esi_id[i]] << '\t' << out_beta[i] << '\t' << out_se[i] << '\t' << out_pval[i]
+        << '\n';
+  }
+
+  smr.close();
+  std::cout << "Extracted results of " << out_esi_id.size()
+            << " items have been saved in the plaint text file [" + smrfile + "]." << std::endl;
+}
+/*
+void standardization(char* outFileName, char* eqtlFileName,bool bFlag,char* freqName, char* vpFileName)
+{
+    eqtlInfo esdata;
+    if(eqtlFileName==nullptr) throw("Error: please input eQTL summary data for SMR analysis by the flag
+--eqtl-summary."); if(freqName==nullptr && vpFileName==nullptr) throw("Error: please input feq data or variance data for
+standardisation by the flag --freq or --probe-var."); read_esifile(&esdata, std::string(eqtlFileName)+".esi");
+read_epifile(&esdata, std::string(eqtlFileName)+".epi"); read_besdfile(&esdata, std::string(eqtlFileName)+".besd");
+if(esdata._rowid.empty()
+&& esdata._bxz.empty())
+    {
+        printf("No data included from %s in the analysis.\n",eqtlFileName);
+        exit(EXIT_FAILURE);
+    }
+
+    if(vpFileName!=nullptr)
+    {
+
+        read_probevarfile(&esdata, std::string(vpFileName));
+        for(int i=0;i<esdata._probNum;i++)
+        {
+            double prbvar_sqrt=sqrt(esdata._epi_var[i]);
+            if(esdata._rowid.empty())
+            {
+                for (int j = 0; j<esdata._esi_include.size(); j++)
+                {
+                    if (fabs(esdata._sexz[i][j] + 9) > 1e-6)
+                    {
+
+                        float bxz=esdata._bxz[i][j];
+                        float sexz=esdata._sexz[i][j];
+                        esdata._bxz[i][j]=bxz/prbvar_sqrt;
+                        esdata._sexz[i][j]=sexz/prbvar_sqrt;
+                    }
+                }
+
+            }
+            else{
+                std::uint64_t beta_start=esdata._cols[i<<1];
+                std::uint64_t se_start=esdata._cols[1+(i<<1)];
+                std::uint64_t numsnps=se_start-beta_start;
+                for(std::uint64_t j=0;j<numsnps;j++)
+                {
+                    float bxz=esdata._val[beta_start+j];
+                    float sexz=esdata._val[se_start+j];
+                    esdata._val[beta_start+j]=bxz/prbvar_sqrt;
+                    esdata._val[se_start+j]=sexz/prbvar_sqrt;
+                }
+            }
+
+        }
+
+    }
+    else if(freqName!=nullptr)
+    {
+
+        update_freq(&esdata, std::string(freqName));
+        for(int i=0;i<esdata._probNum;i++)
+        {
+            if(esdata._rowid.empty())
+            {
+                for (int j = 0; j<esdata._esi_include.size(); j++)
+                {
+                    if (fabs(esdata._sexz[i][j] + 9) > 1e-6)
+                    {
+
+                        float bxz=esdata._bxz[i][j];
+                        float sexz=esdata._sexz[i][j];
+                        float p=esdata._esi_freq[j];
+                        float z=bxz/sexz;
+                        float b=z/sqrt(2*p*(1-p)*(n+z*z));
+                        float se=1/sqrt(2*p*(1-p)*(n+z*z));
+                        esdata._bxz[i][j]=b;
+                        esdata._sexz[i][j]=se;
+                    }
+                }
+
+            }
+            else{
+                std::uint64_t beta_start=esdata._cols[i<<1];
+                std::uint64_t se_start=esdata._cols[1+(i<<1)];
+                std::uint64_t numsnps=se_start-beta_start;
+                for(std::uint64_t j=0;j<numsnps;j++)
+                {
+                    std::uint64_t ge_rowid=esdata._rowid[beta_start+j];
+                    float bxz=esdata._val[beta_start+j];
+                    float sexz=esdata._val[se_start+j];
+                    float p=esdata._esi_freq[ge_rowid];
+                    float z=bxz/sexz;
+                    float b=z/sqrt(2*p*(1-p)*(n+z*z));
+                    float se=1/sqrt(2*p*(1-p)*(n+z*z));
+                    esdata._val[beta_start+j]=b;
+                    esdata._val[se_start+j]=se;
+                }
+            }
+
+        }
+
+    }
+   write_besd(outFileName, &esdata);
+}
+*/
+
+/*
+    Function:
+        lookup eqtl summary date, and filter by some conditions, such as p_value,
+        chromosome number, et al.
+
+    Arguments:
+        outFileName: output file name.
+        eqtlFileName: eqtl summary file name prefix.
+
+ */
+
+void lookup(char* outFileName, char* eqtlFileName, char* snplstName, char* problstName, char* genelistName,
+            double plookup, bool bFlag, int chr, int prbchr, int snpchr, char* snprs, char* fromsnprs, char* tosnprs,
+            char* prbname, char* fromprbname, char* toprbname, int snpWind, int prbWind, char* genename, int fromsnpkb,
+            int tosnpkb, int fromprbkb, int toprbkb, bool snpwindFlag, bool prbwindFlag, bool cis_flag, int cis_itvl,
+            char* snpproblstName) {
+  std::string logstr;
+  int flag4chr = 0;
+  if (chr != 0) flag4chr++;
+  if (prbchr != 0 || snpchr != 0) flag4chr++;
+  if (flag4chr == 2) {
+    logstr =
+        "WARNING: --chr is not surpposed to use together with --probe-chr \
+                or --snp-chr. --chr will be disabled.\n";
+    chr = 0;
+    fputs(logstr.c_str(), stdout);
+  }
+
+  std::unordered_map<std::string, std::string> prb_snp;
+  eqtlInfo eqtlinfo;
+
+  std::cout << std::endl << "Reading eQTL summary data..." << std::endl;
+  // eqtlFileName if prefix of eqtl summary data. it contain epi, esi and besd file.
+  if (eqtlFileName != nullptr) {
+    read_epifile(&eqtlinfo, std::string(eqtlFileName) + ".epi");
+    epi_man(&eqtlinfo, problstName, genelistName, chr, prbchr, prbname, fromprbname, toprbname, prbWind, fromprbkb,
+            toprbkb, prbwindFlag, genename);
+
+    read_esifile(&eqtlinfo, std::string(eqtlFileName) + ".esi");
+    esi_man(&eqtlinfo, snplstName, chr, snpchr, snprs, fromsnprs, tosnprs, snpWind, fromsnpkb, tosnpkb, snpwindFlag,
+            cis_flag, cis_itvl, prbname);
+
+    if (snpproblstName) extract_targets(&eqtlinfo, snpproblstName, prb_snp);
+
+    read_besdfile(&eqtlinfo, std::string(eqtlFileName) + ".besd");
+    if (eqtlinfo._rowid.empty() && eqtlinfo._bxz.empty()) {
+      printf("No data included from %s in the analysis.\n", eqtlFileName);
+      exit(EXIT_FAILURE);
+    }
+  } else
+    throw("Error: please input the eQTL summary information for the eQTL data files by the option --beqtl-summary.\n");
+
+  std::vector<int> out_esi_id;
+  std::vector<int> out_epi_id;
+  std::vector<float> out_beta;
+  std::vector<float> out_se;
+  std::vector<double> out_pval;
+  if (eqtlinfo._valNum == 0) {
+    for (std::uint32_t i = 0; i < eqtlinfo._probNum; i++) {
+      std::string rstarget = "";
+      if (snpproblstName) {
+        auto iter = prb_snp.find(eqtlinfo._epi_prbID[i]);
+        if (iter == prb_snp.end()) {
+          printf("ERROR: Bugs found.\n ");
+          exit(EXIT_FAILURE);
+        }
+        rstarget = iter->second;
+      }
+
+      for (std::uint32_t j = 0; j < eqtlinfo._snpNum; j++) {
+        if (!snpproblstName || (snpproblstName && (rstarget == eqtlinfo._esi_rs[j]))) {
+          double beta = eqtlinfo._bxz[i][j];
+          double se = eqtlinfo._sexz[i][j];
+          if (fabs(se + 9) < 1e-6) continue;
+          double zsxz, pxz;
+          if (beta == 0.0 && se == 0.0) {
+            pxz = 1.0;
+          } else {
+            zsxz = beta / se;
+            pxz = pchisq(zsxz * zsxz, 1);
+            if (pxz == 0.0) {
+              printf("WARNING: p-value of 0 found in the query format and changed to min double value %e.\n",
+                     __DBL_MIN__);
+              pxz = __DBL_MIN__;
+            }
+          }
+
+          if (pxz <= plookup) {
+            out_esi_id.push_back(j);
+            out_epi_id.push_back(i);
+            out_beta.push_back(beta);
+            out_se.push_back(se);
+            out_pval.push_back(pxz);
+          }
+        }
+      }
+    }
+  } else {
+    if (eqtlinfo._val.size() == 0) {
+      throw("Error: No data extracted from the input, please check.\n");
+    }
+
+    for (std::uint32_t i = 0; i < eqtlinfo._probNum; i++) {
+      std::uint64_t proid = eqtlinfo._include[i];
+      std::uint64_t pos = eqtlinfo._cols[proid << 1];
+      std::uint64_t pos1 = eqtlinfo._cols[(proid << 1) + 1];
+      std::uint64_t num = pos1 - pos;
+      std::string rstarget = "";
+      if (snpproblstName) {
+        auto iter = prb_snp.find(eqtlinfo._epi_prbID[proid]);
+        if (iter == prb_snp.end()) {
+          printf("ERROR: Bugs found.\n ");
+          exit(EXIT_FAILURE);
+        }
+        rstarget = iter->second;
+      }
+      for (int j = 0; j < num; j++) {
+        if (!snpproblstName || (snpproblstName && (rstarget == eqtlinfo._esi_rs[eqtlinfo._rowid[pos + j]]))) {
+          double beta = eqtlinfo._val[pos + j];
+          double se = eqtlinfo._val[pos + j + num];
+          double zsxz, pxz;
+          if (beta == 0.0 && se == 0.0) {
+            pxz = 1.0;
+          } else {
+            zsxz = beta / se;
+            pxz = pchisq(zsxz * zsxz, 1);
+            if (pxz == 0.0) {
+              printf("WARNING: p-value of 0 found in the query format and changed to min double value %e.\n",
+                     __DBL_MIN__);
+              pxz = __DBL_MIN__;
+            }
+          }
+          if (pxz <= plookup) {
+            out_esi_id.push_back(eqtlinfo._rowid[pos + j]);
+            out_epi_id.push_back(i);
+            out_beta.push_back(beta);
+            out_se.push_back(se);
+            out_pval.push_back(pxz);
+          }
+        }
+      }
+    }
+  }
+
+  std::string smrfile = std::string(outFileName) + ".txt";
+  std::ofstream smr(smrfile.c_str());
+  if (!smr) throw("Error: can not open the file " + smrfile + " to save!");
+
+  smr << "SNP" << '\t' << "Chr" << '\t' << "BP" << '\t' << "A1" << '\t' << "A2" << '\t' << "Freq" << '\t' << "Probe"
+      << '\t' << "Probe_Chr" << '\t' << "Probe_bp" << '\t' << "Gene" << '\t' << "Orientation" << '\t' << "b" << '\t'
+      << "SE" << '\t' << "p" << '\n';
+
+  for (int i = 0; i < out_esi_id.size(); i++) {
+    smr << eqtlinfo._esi_rs[out_esi_id[i]] << '\t' << eqtlinfo._esi_chr[out_esi_id[i]] << '\t'
+        << eqtlinfo._esi_bp[out_esi_id[i]] << '\t' << eqtlinfo._esi_allele1[out_esi_id[i]] << '\t'
+        << eqtlinfo._esi_allele2[out_esi_id[i]] << '\t'
+        << ((eqtlinfo._esi_freq[out_esi_id[i]] + 9 > 1e-6) ? atos(eqtlinfo._esi_freq[out_esi_id[i]]) : "NA") << '\t'
+        << eqtlinfo._epi_prbID[out_epi_id[i]] << '\t' << eqtlinfo._epi_chr[out_epi_id[i]] << '\t'
+        << eqtlinfo._epi_bp[out_epi_id[i]] << '\t' << eqtlinfo._epi_gene[out_epi_id[i]] << '\t'
+        << eqtlinfo._epi_orien[out_epi_id[i]] << '\t' << out_beta[i] << '\t' << out_se[i] << '\t' << out_pval[i]
+        << '\n';
+  }
+
+  smr.close();
+  std::cout << "Extracted results of " << out_esi_id.size() << " SNPs have been saved in the file [" + smrfile + "]."
+            << std::endl;
+}
+
+void rm_unmatched_snp(gwasData* gdata, eqtlInfo* esdata) {
+  std::cout << "Checking the consistency of SNP alleles between GWAS summary data and eQTL summary data..."
+            << std::endl;
+  // get the common SNPs
+  std::vector<std::string> slctSNPs;
+  std::vector<int> id_unmatched_esd;
+  std::vector<int> id_unmatched_gwas;
+  std::vector<int> gdId;
+  std::vector<int> edId;
+  edId.clear();
+  long pre_size = esdata->_esi_include.size();
+  std::vector<std::string> essnp;
+  if (esdata->_esi_include.size() < esdata->_snpNum) {
+    for (int i = 0; i < esdata->_esi_include.size(); i++) essnp.push_back(esdata->_esi_rs[esdata->_esi_include[i]]);
+    StrFunc::match_only(essnp, gdata->snpName, gdId);
+    if (gdId.empty()) throw("Error: no common SNPs found.");
+    for (int i = 0; i < gdId.size(); i++) slctSNPs.push_back(gdata->snpName[gdId[i]]);
+  } else {
+    StrFunc::match_only(esdata->_esi_rs, gdata->snpName, gdId);
+    if (gdId.empty()) throw("Error: no common SNPs found.");
+    for (int i = 0; i < gdId.size(); i++) slctSNPs.push_back(gdata->snpName[gdId[i]]);
+  }
+
+  // alleles check
+  StrFunc::match(slctSNPs, esdata->_esi_rs, edId);
+  id_unmatched_esd.clear();
+  id_unmatched_gwas.clear();
+  for (int i = 0; i < edId.size(); i++) {
+    std::string ga1, ga2, ea1, ea2, rs1, rs2;
+    rs1 = gdata->snpName[gdId[i]];
+    rs2 = esdata->_esi_rs[edId[i]];
+    ga1 = gdata->allele_1[gdId[i]];
+    ga2 = gdata->allele_2[gdId[i]];
+    ea1 = esdata->_esi_allele1[edId[i]];
+    ea2 = esdata->_esi_allele2[edId[i]];
+    // use the allele in eQTL summary data as the reference allele. so we won't get the whole besd into memroy
+    if (ea1 == ga1 && ea2 == ga2) {
+    } else if (ea1 == ga2 && ea2 == ga1) {
+      gdata->byz[gdId[i]] = -gdata->byz[gdId[i]];
+
+    } else {
+      id_unmatched_esd.push_back(edId[i]);
+      id_unmatched_gwas.push_back(gdId[i]);
+    }
+  }
+  if (id_unmatched_esd.size() > 0) {
+    std::vector<int> tmpvec;
+    esdata->_esi_include.swap(tmpvec);
+    set_complement(id_unmatched_esd, tmpvec, esdata->_esi_include);
+  }
+  if (id_unmatched_gwas.size() > 0) {
+    std::vector<int> tmpvec;
+    gdata->_include.swap(tmpvec);
+    set_complement(id_unmatched_gwas, tmpvec, gdata->_include);
+  }
+  std::cout << id_unmatched_esd.size() << " SNPs failed in allele check and have been excluded. Total "
+            << gdata->_include.size() << " SNPs left in GWAS summary dataset and " << esdata->_esi_include.size()
+            << " SNPs left in eQTL summary dtaset." << std::endl;
+}
+
+void rm_unmatched_snp(eqtlInfo* etrait, eqtlInfo* esdata) {
+  std::vector<int> id_unmatched_esd;
+  std::vector<int> id_unmatched_etrait;
+  // get the common SNPs
+  std::vector<std::string> slctSNPs;
+  std::vector<std::string> cmmnSNPs;
+  std::vector<int> gdId;
+  std::vector<int> edId;
+  cmmnSNPs.clear();
+  edId.clear();
+  std::string logstr = "Checking the consistency of SNP allelesbetween 2 eQTL summary datasets. ";
+  std::cout << logstr << std::endl;
+  std::vector<std::string> etsnp;
+  std::vector<std::string> essnp;
+  if (esdata->_esi_include.size() < esdata->_snpNum || etrait->_esi_include.size() < etrait->_snpNum) {
+    for (int i = 0; i < esdata->_esi_include.size(); i++) essnp.push_back(esdata->_esi_rs[esdata->_esi_include[i]]);
+    for (int i = 0; i < etrait->_esi_include.size(); i++) etsnp.push_back(etrait->_esi_rs[etrait->_esi_include[i]]);
+    match_only(essnp, etsnp, gdId);
+    if (gdId.empty()) throw("Error: no SNPs in common.");
+    for (int i = 0; i < gdId.size(); i++) slctSNPs.push_back(etsnp[gdId[i]]);
+  } else {
+    StrFunc::match_only(esdata->_esi_rs, etrait->_esi_rs, gdId);
+    if (gdId.empty()) throw("Error: no SNPs in common.");
+    for (int i = 0; i < gdId.size(); i++) slctSNPs.push_back(etrait->_esi_rs[gdId[i]]);
+  }
+
+  // alleles check
+  match(slctSNPs, esdata->_esi_rs, edId);
+  gdId.clear();
+  match(slctSNPs, etrait->_esi_rs, gdId);
+  cmmnSNPs.clear();
+
+  for (int i = 0; i < edId.size(); i++) {
+    std::string ta1, ta2, ea1, ea2;
+
+    ta1 = etrait->_esi_allele1[gdId[i]];
+    ta2 = etrait->_esi_allele2[gdId[i]];
+    ea1 = esdata->_esi_allele1[edId[i]];
+    ea2 = esdata->_esi_allele2[edId[i]];
+    // use the allele in eQTL summary data as the reference allele. so we won't get the whole besd into memroy
+    if (ea1 == ta1 && ea2 == ta2) {
+    } else if (ea1 == ta2 && ea2 == ta1) {
+      if (etrait->_val.size() > 0) {
+        int count = 0;
+        for (int j = 0; j < etrait->_rowid.size(); j++) {
+          if (etrait->_rowid[j] == gdId[i]) {
+            count++;
+            if (count & 1) etrait->_val[j] = -etrait->_val[j];
+          }
+        }
+      } else {
+        for (int j = 0; j < etrait->_include.size(); j++)
+          if (etrait->_sexz[j][gdId[i]] + 9 > 1e-6) etrait->_bxz[j][gdId[i]] = -etrait->_bxz[j][gdId[i]];
+      }
+
+    } else {
+      id_unmatched_esd.push_back(edId[i]);
+      id_unmatched_etrait.push_back(gdId[i]);
+    }
+  }
+
+  if (id_unmatched_esd.size() > 0) {
+    std::vector<int> tmpvec;
+    esdata->_esi_include.swap(tmpvec);
+    set_complement(id_unmatched_esd, tmpvec, esdata->_esi_include);
+  }
+  if (id_unmatched_etrait.size() > 0) {
+    std::vector<int> tmpvec;
+    etrait->_esi_include.swap(tmpvec);
+    set_complement(id_unmatched_etrait, tmpvec, etrait->_esi_include);
+  }
+
+  std::cout << id_unmatched_esd.size() << " SNPs failed in allele check and have been excluded. Total "
+            << etrait->_esi_include.size() << " SNPs left in one eQTL summary dataset and "
+            << esdata->_esi_include.size() << " SNPs left in another eQTL summary dtaset." << std::endl;
+}
+
+void read_gene_anno(char* geneAnnoName, std::vector<int>& chr, std::vector<std::string>& genename,
+                    std::vector<int>& start, std::vector<int>& end) {
+  std::ifstream flptr;
+  flptr.open(geneAnnoName);
+  if (!flptr) throw("Error: can not open the file [" + std::string(geneAnnoName) + "] to read.");
+
+  std::cout << "Reading gene annotation information from [" + std::string(geneAnnoName) + "]." << std::endl;
+
+  char buf[MAX_LINE_SIZE];
+  int lineNum(0);
+
+  while (!flptr.eof()) {
+    std::string tmpStr;
+    flptr.getline(buf, MAX_LINE_SIZE);
+    if (buf[0] != '\0') {
+      std::istringstream iss(buf);
+      iss >> tmpStr;  // chr
+      if (tmpStr == "X" || tmpStr == "x") chr.push_back(23);
+      else if (tmpStr == "Y" || tmpStr == "y") chr.push_back(24);
+      else chr.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;  // start
+      start.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;  // end
+      end.push_back(atoi(tmpStr.c_str()));
+      iss >> tmpStr;  // gene
+      genename.push_back(tmpStr.c_str());
+      lineNum++;
+    }
+  }
+  std::cout << lineNum << " gene annotation infomation to be included from [" + std::string(geneAnnoName) + "]."
+            << std::endl;
+  flptr.close();
+}
+void read_gene_anno_strand(char* geneAnnoName, std::vector<int>& chr, std::vector<std::string>& genename,
+                           std::vector<int>& start, std::vector<int>& end, std::vector<std::string>& strand) {
+  std::ifstream flptr;
+  flptr.open(geneAnnoName);
+  if (!flptr) throw("Error: can not open the file [" + std::string(geneAnnoName) + "] to read.");
+
+  std::cout << "Reading gene annotation information from [" + std::string(geneAnnoName) + "]." << std::endl;
+
+  char buf[MAX_LINE_SIZE];
+  int lineNum(0);
+  std::vector<std::string> vs_buf;
+  int col_num = -9;
+
+  while (!flptr.eof()) {
+    std::string tmpStr;
+    flptr.getline(buf, MAX_LINE_SIZE);
+    if (buf[0] != '\0') {
+      vs_buf.clear();
+      int tmpnum = split_string(buf, vs_buf, ", \t\n");
+      if (tmpnum != 4 && tmpnum != 5) {
+        printf("ERROR: column number is not correct in row %d!\n", lineNum + 2);
+        exit(EXIT_FAILURE);
+      }
+      if (col_num == -9) {
+        col_num = tmpnum;
+      } else {
+        if (col_num != tmpnum) {
+          printf("ERROR: column number is not correct in row %d!\n", lineNum + 2);
+          exit(EXIT_FAILURE);
+        }
+      }
+      int tmpchr;
+      if (vs_buf[0] == "X" || vs_buf[0] == "x") tmpchr = 23;
+      else if (vs_buf[0] == "Y" || vs_buf[0] == "y") tmpchr = 24;
+      else tmpchr = atoi(vs_buf[0].c_str());
+      chr.push_back(tmpchr);
+      start.push_back(atoi(vs_buf[1].c_str()));
+      end.push_back(atoi(vs_buf[2].c_str()));
+      genename.push_back(vs_buf[3].c_str());
+      if (col_num == 5) strand.push_back(vs_buf[4].c_str());
+      lineNum++;
+    }
+  }
+  std::cout << lineNum << " gene annotation infomation to be included from [" + std::string(geneAnnoName) + "]."
+            << std::endl;
+  flptr.close();
+}
+
+void plot(char* outFileName, char* bFileName, char* gwasFileName, char* eqtlFileName, double maf, char* indilstName,
+          char* snplstName, char* problstName, bool bFlag, double p_hetero, double ld_top, int m_hetero,
+          char* indilst2remove, char* snplst2exclde, char* problst2exclde, double p_smr, char* refSNP,
+          bool heidioffFlag, int cis_itvl, char* genelistName, int chr, int prbchr, char* prbname, char* fromprbname,
+          char* toprbname, int prbWind, int fromprbkb, int toprbkb, bool prbwindFlag, char* genename, int snpchr,
+          char* snprs, char* fromsnprs, char* tosnprs, int snpWind, int fromsnpkb, int tosnpkb, bool snpwindFlag,
+          bool cis_flag, char* geneAnnoName) {
+  setNbThreads(thread_num);
+  if (!prbwindFlag) throw("Error: please input probe window by the flag --probe-wind.");
+  if (!heidioffFlag && bFileName == nullptr) throw("Error: please input Plink file by the flag --bfile.");
+  if (gwasFileName == nullptr) throw("Error: please input GWAS summary data  by the flag --gwas-summary.");
+  if (eqtlFileName == nullptr) throw("Error: please input eQTL summary data  by the flag --eqtl-summary.");
+  if (geneAnnoName == nullptr) throw("Error: please input gene annotation file by the flag --gene-list.");
+
+  std::vector<int> gene_anno_chr;
+  std::vector<std::string> gene_anno_genename;
+  std::vector<int> gene_anno_start;
+  std::vector<int> gene_anno_end;
+  read_gene_anno(geneAnnoName, gene_anno_chr, gene_anno_genename, gene_anno_start, gene_anno_end);
+  std::map<std::string, int> gene_anno_map;
+  std::map<std::string, int>::iterator iter;
+  for (int i = 0; i < gene_anno_genename.size(); i++)
+    gene_anno_map.insert(std::pair<std::string, int>(gene_anno_genename[i], i));
+
+  eqtlInfo prbhead;
+  read_epifile(&prbhead, std::string(eqtlFileName) + ".epi");
+  if (problstName != nullptr || genelistName != nullptr) {
+    if (problstName != nullptr) extract_prob(&prbhead, problstName);
+    if (genelistName != nullptr) extract_prob_by_gene(&prbhead, genelistName);
+  } else if (prbname != nullptr) {
+    extract_eqtl_single_probe(&prbhead, prbname);
+  }
+
+  std::cout << "\nThere would create " << prbhead._include.size() << " plot files..." << std::endl;
+  if (prbhead._include.size() > 1024)
+    std::cout << "WARNING: Too many files!!! We strongly recommend using --probe or --extract-probe." << std::endl;
+
+  for (int plotid = 0; plotid < prbhead._include.size(); plotid++) {
+    std::string plotprbname = prbhead._epi_prbID[prbhead._include[plotid]];
+
+    gwasData gdata_;
+    eqtlInfo esdata_;
+    bInfo bdata;
+    gwasData gdata;
+    eqtlInfo esdata;
+    double threshold = chi_val(1, p_hetero);
+    bool heidiFlag = false;
+    if (refSNP != nullptr) heidiFlag = true;
+
+    std::cout << "\nRetrieving SMR results for plot..." << std::endl;
+    read_gwas_data(&gdata, gwasFileName);
+    read_esifile(&esdata, std::string(eqtlFileName) + ".esi");
+    esi_man(&esdata, snplstName, chr, snpchr, snprs, fromsnprs, tosnprs, snpWind, fromsnpkb, tosnpkb, snpwindFlag,
+            false, cis_itvl, plotprbname.c_str());
+    if (snplst2exclde != nullptr) exclude_eqtl_snp(&esdata, snplst2exclde);
+    if (!heidioffFlag) {
+      read_famfile(&bdata, std::string(bFileName) + ".fam");
+      if (indilstName != nullptr) keep_indi(&bdata, indilstName);
+      if (indilst2remove != nullptr) remove_indi(&bdata, indilst2remove);
+      read_bimfile(&bdata, std::string(bFileName) + ".bim");
+      if (snplstName != nullptr) extract_snp(&bdata, snplstName);
+      if (snplst2exclde != nullptr) exclude_snp(&bdata, snplst2exclde);
+      allele_check(&bdata, &gdata, &esdata);
+      read_bedfile(&bdata, std::string(bFileName) + ".bed");
+      if (bdata._mu.empty()) calcu_mu(&bdata);
+      if (maf > 0) {
+        filter_snp_maf(&bdata, maf);
+        update_geIndx(&bdata, &gdata, &esdata);
+      }
+
+    } else {
+      allele_check(&gdata, &esdata);
+    }
+
+    update_gwas(&gdata);
+    std::cout << "Reading eQTL summary data..." << std::endl;
+    read_epifile(&esdata, std::string(eqtlFileName) + ".epi");
+    extract_prob(&esdata, plotprbname, prbWind);
+
+    read_besdfile(&esdata, std::string(eqtlFileName) + ".besd");
+    if (esdata._rowid.empty() && esdata._bxz.empty()) {
+      printf("No data included from %s in the analysis.\n", eqtlFileName);
+      exit(EXIT_FAILURE);
+    }
+
+    unsigned int probNum = esdata._probNum;
+
+    std::vector<double> bxz;
+    std::vector<double> sexz;
+    std::vector<std::uint32_t> curId;
+    std::vector<std::string> eName;
+    std::vector<int> snpchrom;
+
+    std::vector<std::string> allele1;
+    std::vector<std::string> allele2;
+    std::vector<std::uint32_t> bpsnp;
+    std::vector<double> freq;
+
+    std::vector<double> byz;
+    std::vector<double> seyz;
+    std::vector<double> pyz;
+    VectorXd zsxz;
+
+    std::vector<int> sn_ids;
+
+    VectorXd _byz;
+    VectorXd _seyz;
+    VectorXd _bxz;
+    VectorXd _sexz;
+    VectorXd _zsxz;
+    MatrixXd _X;
+    MatrixXd _LD;
+    VectorXd ld_v;
+    MatrixXd _LD_heidi;
+    MatrixXd _X_heidi;
+    int cis_itvl_bp = cis_itvl * 1000;
+
+    // for plot
+    std::string plotdir = "";
+    std::string plotnm = outFileName;
+    for (long j = strlen(outFileName) - 1; j >= 0; j--)
+      if (outFileName[j] == '/') {
+        plotdir = std::string(outFileName).substr(0, j + 1);
+        plotnm = std::string(outFileName).substr(j + 1, strlen(outFileName));
+        break;
+      }
+    if (plotdir == "") plotdir = "./";
+
+    plotdir = std::string(plotdir) + "plot";
+    struct stat st = {0};
+    if (stat(plotdir.c_str(), &st) == -1) {
+#if defined _WIN64 || defined _WIN32
+      _mkdir(plotdir.c_str());
+#else
+      mkdir(plotdir.c_str(), 0755);
+#endif
+    }
+    std::string plot_path = std::string(plotdir) + "/" + plotnm + "." + plotprbname + ".txt";
+
+    // probe info
+    std::vector<std::string> epi_out_id;
+    std::vector<int> epi_out_chr;
+    std::vector<int> epi_out_bp;
+    std::vector<std::string> epi_out_gene;
+    std::vector<char> epi_out_orien;
+    std::vector<double> epi_out_pheidi;
+    std::vector<double> epi_out_psmr;
+    std::vector<int> epi_out_start;
+    std::vector<int> epi_out_end;
+
+    // eqtl ld info
+    std::vector<int> ldprbid;
+    std::vector<std::string> ldprb;
+    std::vector<int> ldnperprb;
+    std::vector<std::string> ldrs;
+    std::vector<double> outld;
+    ldnperprb.push_back(0);
+
+    long idx = std::find(esdata._epi_prbID.begin(), esdata._epi_prbID.end(), plotprbname) - esdata._epi_prbID.begin();
+    if (idx == esdata._epi_prbID.size()) {
+      std::string logstr = "ERROR: Can't find probe " + std::string(plotprbname) + ".\n";
+      fputs(logstr.c_str(), stdout);
+      exit(1);
+    }
+    int minBP = esdata._epi_bp[idx] - prbWind * 1000 > 0 ? (esdata._epi_bp[idx] - prbWind * 1000) : 0;
+    int maxBP = esdata._epi_bp[idx] + prbWind * 1000;
+    int refprbchr = esdata._epi_chr[idx];
+
+    for (int i = 0; i < probNum; i++) {
+      // extract info from eqtl summary and gwas summary
+      bxz.clear();
+      sexz.clear();
+      curId.clear();  // is the idxes of bfile._include not the values of
+      eName.clear();
+      snpchrom.clear();
+      byz.clear();
+      seyz.clear();
+      pyz.clear();
+      allele1.clear();
+      allele2.clear();
+      bpsnp.clear();
+      freq.clear();
+      long maxid = -9;
+      int probebp = esdata._epi_bp[i];
+      int probechr = esdata._epi_chr[i];
+      std::string probenm = esdata._epi_prbID[i];
+      int tmpminBP = probebp;
+      int tmpmaxBP = probebp;
+      if (esdata._rowid.empty()) {
+        for (int j = 0; j < bdata._include.size();
+             j++)  // bdata._include.size() == esdata._esi_include.size() == gdata._include.size()
+        {
+          if (fabs(esdata._sexz[i][j] + 9) > 1e-6) {
+            int snpbp = esdata._esi_bp[j];
+            int snpchr = esdata._esi_chr[j];
+            if (snpchr == probechr && fabs(probebp - snpbp) <= cis_itvl_bp) {
+              tmpminBP = snpbp < tmpminBP ? snpbp : tmpminBP;
+              tmpmaxBP = snpbp > tmpmaxBP ? snpbp : tmpmaxBP;
+              bxz.push_back(esdata._bxz[i][j]);
+              sexz.push_back(esdata._sexz[i][j]);
+              byz.push_back(gdata.byz[j]);
+              seyz.push_back(gdata.seyz[j]);
+              pyz.push_back(gdata.pvalue[j]);
+              curId.push_back(j);
+              eName.push_back(esdata._esi_rs[j]);
+              snpchrom.push_back(esdata._esi_chr[j]);
+              if (heidiFlag && esdata._esi_rs[j] == std::string(refSNP)) maxid = (eName.size() - 1);
+              if (!heidioffFlag)  // if heidi off , bfile is not necessary to read.
+              {
+                freq.push_back(bdata._mu[bdata._include[j]] / 2);
+              }
+              allele1.push_back(esdata._esi_allele1[j]);
+              allele2.push_back(esdata._esi_allele2[j]);
+              bpsnp.push_back(esdata._esi_bp[j]);
+            }
+          }
+        }
+
+      } else {
+        std::uint64_t beta_start = esdata._cols[i << 1];
+        std::uint64_t se_start = esdata._cols[1 + (i << 1)];
+        std::uint64_t numsnps = se_start - beta_start;
+        for (int j = 0; j < numsnps; j++) {
+          int ge_rowid = esdata._rowid[beta_start + j];
+          int snpbp = esdata._esi_bp[ge_rowid];
+          int snpchr = esdata._esi_chr[ge_rowid];
+
+          if (snpchr == probechr && fabs(probebp - snpbp) <= cis_itvl_bp) {
+            tmpminBP = snpbp < tmpminBP ? snpbp : tmpminBP;
+            tmpmaxBP = snpbp > tmpmaxBP ? snpbp : tmpmaxBP;
+            bxz.push_back(esdata._val[beta_start + j]);
+            sexz.push_back(esdata._val[se_start + j]);
+            byz.push_back(gdata.byz[ge_rowid]);
+            seyz.push_back(gdata.seyz[ge_rowid]);
+            pyz.push_back(gdata.pvalue[ge_rowid]);
+            curId.push_back(ge_rowid);
+            eName.push_back(esdata._esi_rs[ge_rowid]);
+            snpchrom.push_back(esdata._esi_chr[ge_rowid]);
+            if (heidiFlag && esdata._esi_rs[ge_rowid] == std::string(refSNP)) maxid = (eName.size() - 1);
+            allele1.push_back(esdata._esi_allele1[ge_rowid]);
+            allele2.push_back(esdata._esi_allele2[ge_rowid]);
+            bpsnp.push_back(esdata._esi_bp[ge_rowid]);
+            if (!heidioffFlag) {
+              freq.push_back(bdata._mu[bdata._include[ge_rowid]] / 2);
+            }
+          }
+        }
+      }
+      if (heidiFlag && maxid == -9) continue;  // heidi SNP is not in selected SNPs
+      if (bxz.size() == 0) continue;
+
+      epi_out_id.push_back(esdata._epi_prbID[i]);
+      epi_out_chr.push_back(probechr);
+      epi_out_bp.push_back(probebp);
+      epi_out_gene.push_back(esdata._epi_gene[i]);
+      epi_out_orien.push_back(esdata._epi_orien[i]);
+      epi_out_pheidi.push_back(-9);
+      epi_out_psmr.push_back(-9);
+      iter = gene_anno_map.find((esdata._epi_gene[i]));
+      if (iter != gene_anno_map.end()) {
+        epi_out_start.push_back(gene_anno_start[iter->second]);
+        epi_out_end.push_back(gene_anno_end[iter->second]);
+      } else {
+        epi_out_start.push_back(-9);
+        epi_out_end.push_back(-9);
+      }
+
+      Map<VectorXd> ei_bxz(&bxz[0], bxz.size());
+      Map<VectorXd> ei_sexz(&sexz[0], sexz.size());
+
+      zsxz = ei_bxz.array() / ei_sexz.array();
+      if (!heidiFlag) maxid = max_abs_id(zsxz);
+      double pxz_val = pchisq(zsxz[maxid] * zsxz[maxid], 1);
+
+      if (!heidiFlag && pxz_val > p_smr) continue;
+
+      if (tmpminBP < minBP) minBP = tmpminBP;
+      if (tmpmaxBP > maxBP) maxBP = tmpmaxBP;
+
+      double bxy_val = byz[maxid] / bxz[maxid];
+      double sexy_val = sqrt(
+          (seyz[maxid] * seyz[maxid] * bxz[maxid] * bxz[maxid] + sexz[maxid] * sexz[maxid] * byz[maxid] * byz[maxid]) /
+          (bxz[maxid] * bxz[maxid] * bxz[maxid] * bxz[maxid]));
+      double chisqxy = bxy_val * bxy_val / (sexy_val * sexy_val);
+
+      double pxy_val = pchisq(chisqxy, 1);  //   double pxy=chi_prob(1,chisqxy); //works
+
+      epi_out_psmr[i] = pxy_val;
+
+      make_XMat(&bdata, curId, _X);
+      ld_calc_o2m(ld_v, maxid, _X);
+
+      // out ld
+      ldprbid.push_back(i);
+      ldprb.push_back(probenm);
+      ldnperprb.push_back((int)curId.size() + ldnperprb[ldnperprb.size() - 1]);
+      for (int jj = 0; jj < curId.size(); jj++) {
+        ldrs.push_back(esdata._esi_rs[curId[jj]]);
+        outld.push_back(ld_v(jj));
+      }
+
+      sn_ids.clear();  // increase order
+      if (fabs(ld_top - 1) < 1e-6) get_square_idxes(sn_ids, zsxz, threshold);
+      else get_square_ldpruning_idxes(sn_ids, zsxz, threshold, ld_v, maxid, ld_top);
+
+      if (sn_ids.size() < m_hetero) continue;
+
+      _byz.resize(sn_ids.size());
+      _seyz.resize(sn_ids.size());
+      _bxz.resize(sn_ids.size());
+      _sexz.resize(sn_ids.size());
+      _zsxz.resize(sn_ids.size());
+      _X_heidi.resize(_X.rows(), sn_ids.size());
+
+#pragma omp parallel for
+      for (int j = 0; j < sn_ids.size(); j++) {
+        _byz[j] = byz[sn_ids[j]];
+        _seyz[j] = seyz[sn_ids[j]];
+        _bxz[j] = bxz[sn_ids[j]];
+        _sexz[j] = sexz[sn_ids[j]];
+        _zsxz[j] = zsxz[sn_ids[j]];
+        _X_heidi.col(j) = _X.col(sn_ids[j]);
+      }
+      _X.resize(0, 0);
+      cor_calc(_LD_heidi, _X_heidi);
+
+      _X_heidi.resize(0, 0);
+
+      long nsnp = sn_ids.size();
+      double pdev = bxy_hetero3(_byz, _bxz, _seyz, _sexz, _zsxz, _LD_heidi, &nsnp);
+      epi_out_pheidi[i] = pdev;
+    }
+
+    if (ldprbid.size() == 0) {
+      std::string logstr = "No SMR results fetched.\n";
+      fputs(logstr.c_str(), stdout);
+      continue;
+    }
+
+    std::cout << "\nRetrieving GWAS summary information and eQTL summary information for plot..." << std::endl;
+    read_gwas_data(&gdata_, gwasFileName);
+
+    read_epifile(&esdata_, std::string(eqtlFileName) + ".epi");
+    extract_prob(&esdata_, plotprbname, prbWind);
+
+    // get eQTL info in the region [minBP,maxBP]
+    read_esifile(&esdata_, std::string(eqtlFileName) + ".esi");
+    std::vector<int> newIcld;
+    for (int i = 0; i < esdata_._esi_include.size(); i++) {
+      int tmpint = esdata_._esi_include[i];
+      if (esdata_._esi_chr[tmpint] == refprbchr && esdata_._esi_bp[tmpint] >= minBP && esdata_._esi_bp[tmpint] <= maxBP)
+        newIcld.push_back(tmpint);
+    }
+    esdata_._esi_include.clear();
+    esdata_._esi_include = newIcld;
+    std::cout << esdata_._esi_include.size()
+              << " SNPs are extracted from SNP BP: " + atos(minBP) + " bp to SNP BP: " + atos(maxBP) +
+                     " bp of eQTL summary dataset."
+              << std::endl;
+    // get RSs in the region [minBP,maxBP] to select gwas summary
+    read_bimfile(&bdata, std::string(bFileName) + ".bim");
+    std::vector<std::string> bsnprs;
+    std::vector<int> bsnpbp;
+    for (int i = 0; i < bdata._snp_num; i++)
+      if (bdata._chr[i] == refprbchr && bdata._bp[i] <= maxBP && bdata._bp[i] >= minBP) {
+        bsnprs.push_back(bdata._snp_name[i]);
+        bsnpbp.push_back(bdata._bp[i]);
+      }
+
+    std::vector<int> idx1;
+    gdata_.snpBp.clear();
+    gdata_.snpBp.resize(gdata_.snpName.size());
+    gdata_._include.clear();
+    match(gdata_.snpName, bsnprs, idx1);  // get gwas info
+    for (int i = 0; i < gdata_.snpName.size(); i++) {
+      if (idx1[i] != -9) {
+        gdata_._include.push_back(i);
+        gdata_.snpBp[i] = bsnpbp[idx1[i]];
+      }
+    }
+    std::cout << gdata_._include.size()
+              << " SNPs are extracted from SNP BP: " + atos(minBP) + " bp to SNP BP: " + atos(maxBP) +
+                     " bp of GWAS summary dataset."
+              << std::endl;
+
+    update_gwas(&gdata_);
+    rm_unmatched_snp(&gdata_, &esdata_);  // allele check at the same time
+    update_gwas(&gdata_);
+
+    read_besdfile(&esdata_, std::string(eqtlFileName) + ".besd");
+    if (esdata_._rowid.empty() && esdata_._bxz.empty()) {
+      printf("No data included from %s in the analysis.\n", eqtlFileName);
+      exit(EXIT_FAILURE);
+    }
+    // SNP info, the union of gwas and eqtl
+    std::vector<std::string> out_rs;
+    std::vector<int> out_chr;
+    std::vector<int> out_bp;
+    std::vector<std::string> out_a1;
+    std::vector<std::string> out_a2;
+    std::map<std::string, int> snp_name_map;
+    long mapsize = 0;
+    for (int i = 0; i < esdata_._esi_include.size(); i++) {
+      snp_name_map.insert(std::pair<std::string, int>(esdata_._esi_rs[esdata_._esi_include[i]], mapsize));
+      if (mapsize < snp_name_map.size()) {
+        out_rs.push_back(esdata_._esi_rs[esdata_._esi_include[i]]);
+        out_chr.push_back(esdata_._esi_chr[esdata_._esi_include[i]]);
+        out_bp.push_back(esdata_._esi_bp[esdata_._esi_include[i]]);
+        out_a1.push_back(esdata_._esi_allele1[esdata_._esi_include[i]]);
+        out_a2.push_back(esdata_._esi_allele2[esdata_._esi_include[i]]);
+        mapsize = snp_name_map.size();
+      }
+    }
+    for (int i = 0; i < gdata_._include.size(); i++) {
+      snp_name_map.insert(std::pair<std::string, int>(gdata_.snpName[gdata_._include[i]], mapsize));
+      if (mapsize < snp_name_map.size()) {
+        out_rs.push_back(gdata_.snpName[gdata_._include[i]]);
+        out_chr.push_back(refprbchr);
+        out_bp.push_back(gdata_.snpBp[gdata_._include[i]]);
+        out_a1.push_back(gdata_.allele_1[gdata_._include[i]]);
+        out_a2.push_back(gdata_.allele_2[gdata_._include[i]]);
+        mapsize = snp_name_map.size();
+      }
+    }
+    std::vector<int> bprank;
+    getRank_norep(out_bp, bprank);
+    std::vector<std::string> tmptmpstr;
+    tmptmpstr.resize(out_rs.size());
+    for (int i = 0; i < out_rs.size(); i++) tmptmpstr[bprank[i]] = out_rs[i];
+    out_rs.swap(tmptmpstr);
+    std::vector<int> tmptmpint;
+    tmptmpint.resize(out_rs.size());
+    for (int i = 0; i < out_rs.size(); i++) tmptmpint[bprank[i]] = out_bp[i];
+    out_bp.swap(tmptmpint);
+    std::vector<std::string> tmptmpchar;
+    tmptmpchar.resize(out_rs.size());
+    for (int i = 0; i < out_rs.size(); i++) tmptmpchar[bprank[i]] = out_a1[i];
+    out_a1.swap(tmptmpchar);
+    tmptmpchar.resize(out_rs.size());
+    for (int i = 0; i < out_rs.size(); i++) tmptmpchar[bprank[i]] = out_a2[i];
+    out_a2.swap(tmptmpchar);
+
+    // gwas info
+    std::vector<std::string> gwas_rs;
+    std::vector<float> gwas_be;
+    std::vector<float> gwas_se;
+    for (int i = 0; i < gdata_.snpNum; i++) {
+      gwas_rs.push_back(gdata_.snpName[i]);
+      gwas_be.push_back(gdata_.byz[i]);
+      gwas_se.push_back(gdata_.seyz[i]);
+    }
+    // eqtl info
+    std::vector<int> out_esi_id;
+    std::vector<int> out_epi_id;
+    std::vector<std::string> out_epi_name;
+    std::vector<float> out_beta;
+    std::vector<float> out_se;
+    std::vector<double> out_pval;
+    if (esdata_._valNum == 0) {
+      for (std::uint32_t ii = 0; ii < ldprbid.size(); ii++) {
+        int i = ldprbid[ii];
+        for (std::uint32_t j = 0; j < esdata_._snpNum; j++) {
+          double beta = esdata_._bxz[i][j];
+          double se = esdata_._sexz[i][j];
+          if (fabs(se + 9) < 1e-6) continue;
+          double zsxz = beta / se;
+          double pxz = pchisq(zsxz * zsxz, 1);
+          if (pxz <= 1) {
+            out_esi_id.push_back(j);
+            out_epi_id.push_back(i);
+            out_epi_name.push_back(esdata_._epi_prbID[i]);
+            out_beta.push_back(beta);
+            out_se.push_back(se);
+            out_pval.push_back(pxz);
+          }
+        }
+      }
+    } else {
+      if (esdata_._val.size() == 0) {
+        throw("Error: No data extracted from the input, please check.\n");
+      }
+
+      for (std::uint32_t ii = 0; ii < ldprbid.size(); ii++) {
+        int i = ldprbid[ii];
+        std::uint64_t proid = esdata_._include[i];
+        std::uint64_t pos = esdata_._cols[proid << 1];
+        std::uint64_t pos1 = esdata_._cols[(proid << 1) + 1];
+        std::uint64_t num = pos1 - pos;
+        for (int j = 0; j < num; j++) {
+          double beta = esdata_._val[pos + j];
+          double se = esdata_._val[pos + j + num];
+          double zsxz = beta / se;
+          double pxz = pchisq(zsxz * zsxz, 1);
+          if (pxz <= 1) {
+            out_esi_id.push_back(esdata_._rowid[pos + j]);
+            out_epi_id.push_back(i);
+            out_beta.push_back(beta);
+            out_se.push_back(se);
+            out_pval.push_back(pxz);
+          }
+        }
+      }
+    }
+
+    std::vector<double> out_esi_ld;
+    std::vector<std::string> out_esi_rs;
+    std::vector<int> stend;
+    stend.push_back(0);
+    int curprid = out_epi_id[0];
+    for (int i = 0; i < out_esi_id.size(); i++) {
+      if (out_epi_id[i] != curprid) {
+        stend.push_back(i);
+        curprid = out_epi_id[i];
+      }
+      out_esi_rs.push_back(esdata_._esi_rs[out_esi_id[i]]);
+      out_esi_ld.push_back(-9);
+    }
+    stend.push_back((int)out_esi_id.size());
+
+    for (std::uint32_t ii = 0; ii < ldprbid.size(); ii++) {
+      std::vector<std::string> outrs;
+      for (int j = stend[ii]; j < stend[ii + 1]; j++) outrs.push_back(out_esi_rs[j]);
+      std::vector<std::string> ldsnp;
+      for (int j = ldnperprb[ii]; j < ldnperprb[ii + 1]; j++) ldsnp.push_back(ldrs[j]);
+      std::vector<int> idx;
+      match(ldsnp, outrs, idx);
+      for (int j = 0; j < idx.size(); j++) out_esi_ld[stend[ii] + idx[j]] = outld[ldnperprb[ii] + j];
+    }
+    std::cout << "Total " << out_esi_id.size() << " eQTLs for " << ldprbid.size() << " probes are extracted."
+              << std::endl;
+    free_gwas_data(&gdata_);
+
+    FILE* plotfile = nullptr;
+    plotfile = fopen(plot_path.c_str(), "w");
+    if (!(plotfile)) {
+      printf("Open error %s\n", plot_path.c_str());
+      exit(1);
+    }
+
+    std::string outstr = "$probe " + atos(epi_out_id.size()) + " " + plotprbname + '\n';
+    if (fputs_checked(outstr.c_str(), plotfile)) {
+      printf("ERROR: in writing file %s .\n", plot_path.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < epi_out_id.size(); i++) {
+      outstr = epi_out_id[i] + ' ' + atos(epi_out_chr[i]) + ' ' + atos(epi_out_bp[i]) + ' ' + epi_out_gene[i] + ' ' +
+               (epi_out_start[i] == -9
+                    ? "NA"
+                    : (epi_out_start[i] == 23 ? "X" : (epi_out_start[i] == 24 ? "Y" : (atos(epi_out_start[i]))))) +
+               ' ' +
+               (epi_out_end[i] == -9
+                    ? "NA"
+                    : (epi_out_end[i] == 23 ? "X" : (epi_out_end[i] == 24 ? "Y" : (atos(epi_out_end[i]))))) +
+               ' ' + epi_out_orien[i] + ' ' + (epi_out_psmr[i] + 9 < 1e-6 ? "NA" : dtos(epi_out_psmr[i])) + ' ' +
+               (epi_out_pheidi[i] + 9 < 1e-6 ? "NA" : dtos(epi_out_pheidi[i])) + '\n';
+      if (fputs_checked(outstr.c_str(), plotfile)) {
+        printf("ERROR: in writing file %s .\n", plot_path.c_str());
+        exit(EXIT_FAILURE);
+      }
+    }
+    outstr = "$SNP " + atos(out_rs.size()) + '\n';
+    if (fputs_checked(outstr.c_str(), plotfile)) {
+      printf("ERROR: in writing file %s .\n", plot_path.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < out_rs.size(); i++) {
+      outstr = out_rs[i] + ' ' + atos(out_chr[i]) + ' ' + atos(out_bp[i]) + ' ' + out_a1[i] + ' ' + out_a2[i] + '\n';
+      if (fputs_checked(outstr.c_str(), plotfile)) {
+        printf("ERROR: in writing file %s .\n", plot_path.c_str());
+        exit(EXIT_FAILURE);
+      }
+    }
+    outstr = "$GWAS " + atos(gwas_rs.size()) + '\n';
+    if (fputs_checked(outstr.c_str(), plotfile)) {
+      printf("ERROR: in writing file %s .\n", plot_path.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < gwas_rs.size(); i++) {
+      outstr = gwas_rs[i] + ' ' + atos(gwas_be[i]) + ' ' + atos(gwas_se[i]) + '\n';
+      if (fputs_checked(outstr.c_str(), plotfile)) {
+        printf("ERROR: in writing file %s .\n", plot_path.c_str());
+        exit(EXIT_FAILURE);
+      }
+    }
+    outstr = "$eQTL " + atos(ldprbid.size()) + '\n';
+    if (fputs_checked(outstr.c_str(), plotfile)) {
+      printf("ERROR: in writing file %s .\n", plot_path.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < stend.size() - 1; i++) {
+      outstr = esdata_._epi_prbID[out_epi_id[stend[i]]] + " " + atos(stend[i + 1] - stend[i]) + '\n';
+      if (fputs_checked(outstr.c_str(), plotfile)) {
+        printf("ERROR: in writing file %s .\n", plot_path.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (int j = stend[i]; j < stend[i + 1]; j++) {
+        outstr = out_esi_rs[j] + ' ' + atos(out_beta[j]) + ' ' + atos(out_se[j]) + ' ' +
+                 (out_esi_ld[j] + 9 < 1e-6 ? "NA" : atos(out_esi_ld[j])) + '\n';
+        if (fputs_checked(outstr.c_str(), plotfile)) {
+          printf("ERROR: in writing file %s .\n", plot_path.c_str());
+          exit(EXIT_FAILURE);
+        }
+      }
+    }
+    fclose(plotfile);
+    free_gwas_data(&gdata);
+    std::cout << "Information for plot has been saved in " << plot_path << "." << std::endl;
+  }
+}
+
+void read_geneAnno(std::string gAnno_file, std::vector<std::string>& gene_name, std::vector<int>& gene_chr,
+                   std::vector<int>& gene_bp1, std::vector<int>& gene_bp2) {
+  std::ifstream in_gAnno(gAnno_file.c_str());
+  if (!in_gAnno) throw("Error: can not open the file [" + gAnno_file + "] to read.");
+  std::cout << "Reading physical positions of the genes from [" + gAnno_file + "]." << std::endl;
+  std::string str_buf;
+  std::vector<std::string> vs_buf;
+  while (std::getline(in_gAnno, str_buf)) {
+    if (StrFunc::split_string(str_buf, vs_buf) != 4) throw("Error: in line \"" + str_buf + "\".");
+    gene_chr.push_back(atoi(vs_buf[0].c_str()));
+    gene_bp1.push_back(atoi(vs_buf[1].c_str()));
+    gene_bp2.push_back(atoi(vs_buf[2].c_str()));
+    gene_name.push_back(vs_buf[3]);
+  }
+  in_gAnno.close();
+  std::cout << "Physical positions of " << gene_name.size() << " genes have been include." << std::endl;
+}
+
+void sbat_read_snpset(bInfo* bdata, char* snpset_file, std::vector<std::string>& set_name, std::vector<int>& gene_chr,
+                      std::vector<int>& gene_bp1, std::vector<int>& gene_bp2,
+                      std::vector<std::vector<std::string>>& snpset) {
+  std::ifstream in_snpset(snpset_file);
+  if (!in_snpset) throw("Error: can not open the file [" + std::string(snpset_file) + "] to read.");
+  std::cout << "\nReading SNP sets from [" + std::string(snpset_file) + "]." << std::endl;
+  std::string str_buf;
+  std::vector<std::string> vs_buf, snpset_buf, snp_name;
+  std::unordered_map<std::string, int>::iterator iter;
+  int i = 0;
+  std::unordered_map<int, int> chr_map;
+  bool warning = false;
+  while (in_snpset >> str_buf) {
+    if (str_buf != "END" && str_buf != "end") vs_buf.push_back(str_buf);
+    else {
+      if (vs_buf.empty()) continue;
+      int bp1 = INT_MAX;
+      int bp2 = 0;
+      int chr = 0;
+      chr_map.clear();
+      for (i = 1; i < vs_buf.size(); i++) {
+        iter = bdata->_snp_name_map.find(vs_buf[i]);
+        if (iter != bdata->_snp_name_map.end()) {
+          int snpbp = bdata->_bp[iter->second];
+          bp1 = bp1 < snpbp ? bp1 : snpbp;
+          bp2 = bp2 > snpbp ? bp2 : snpbp;
+          chr = snpbp = bdata->_chr[iter->second];
+          chr_map.emplace(chr, i);
+          if (chr_map.size() > 1) {
+            printf("ERROR: SNPs from different chromosomes found in SNP set: %s.\n", vs_buf[0].c_str());
+            exit(EXIT_FAILURE);
+          }
+          snpset_buf.push_back(vs_buf[i]);
+          snp_name.push_back(vs_buf[i]);
+        }
+      }
+
+      if (snpset_buf.size() > 0) {
+        if (bp2 - bp1 > 1000000 && !warning) {
+          printf("WARNING: The size of at least one SNP set is over 1Mb.\n");
+          warning = true;
+        }
+
+        set_name.push_back(vs_buf[0]);
+        gene_chr.push_back(chr);
+        gene_bp1.push_back(bp1);
+        gene_bp2.push_back(bp2);
+        snpset.push_back(snpset_buf);
+      }
+      vs_buf.clear();
+      snpset_buf.clear();
+    }
+  }
+  in_snpset.close();
+  snp_name.erase(std::unique(snp_name.begin(), snp_name.end()), snp_name.end());
+  std::cout << snp_name.size() << " SNPs in " << snpset.size() << " sets have been matched and included." << std::endl;
+}
+
+int maxabsid(std::vector<double>& zsxz, std::vector<int>& ids) {
+  if (ids.size() == 0) {
+    printf("ERROR: no id values found!\n");
+    exit(EXIT_FAILURE);
+  }
+  int id = ids[0];
+  double tmpVal, cmpVal = fabs(zsxz[ids[0]]);
+  for (int i = 1; i < ids.size(); i++) {
+    tmpVal = fabs(zsxz[ids[i]]);
+    if (cmpVal - tmpVal < 1e-6) {
+      cmpVal = tmpVal;
+      id = ids[i];
+    }
+  }
+  return (id);
+}
+
+void rm_cor_sbat(MatrixXd& R, double R_cutoff, int m, std::vector<int>& rm_ID1, std::vector<double>& zxz4smr) {
+  std::vector<int> remain, select;
+  for (int i = 0; i < zxz4smr.size(); i++) remain.push_back(i);
+  while (!remain.empty()) {
+    int maxid = maxabsid(zxz4smr, remain);
+    select.push_back(maxid);
+    std::vector<int> new_remain;
+    for (int i = 0; i < remain.size(); i++) {
+      if (remain[i] != maxid) {
+        if (fabs(R(maxid, remain[i])) > R_cutoff) {
+          rm_ID1.push_back(remain[i]);
+        } else {
+          new_remain.push_back(remain[i]);
+        }
+      }
+    }
+    remain.swap(new_remain);
+  }
+  std::stable_sort(rm_ID1.begin(), rm_ID1.end());
+}
+
+void sbat_calcu_lambda(MatrixXd& X, VectorXd& eigenval, VectorXd& eigenvalxy, int& snp_count, double sbat_ld_cutoff,
+                       std::vector<int>& sub_indx, std::vector<double>& zxz4smr, std::vector<double>& zyz4smr) {
+  int m = snp_count;
+
+  std::vector<int> rm_ID1;
+  double R_cutoff = sbat_ld_cutoff;
+  int qi = 0;  // alternate index
+
+  MatrixXd C;
+  cor_calc(C, X);
+  if (sbat_ld_cutoff < 1) rm_cor_sbat(C, R_cutoff, m, rm_ID1, zxz4smr);
+  // Create new index
+  for (int i = 0; i < m; i++) {
+    if (rm_ID1.size() == 0) sub_indx.push_back(i);
+    else {
+      if (qi < rm_ID1.size() && rm_ID1[qi] == i) qi++;  // Skip removed snp
+      else sub_indx.push_back(i);
+    }
+  }
+  snp_count = (int)sub_indx.size();
+  if (sub_indx.size() < C.size()) {  // Build new matrix
+    MatrixXd D(sub_indx.size(), sub_indx.size());
+    for (int i = 0; i < sub_indx.size(); i++) {
+      for (int j = 0; j < sub_indx.size(); j++) {
+        D(i, j) = C(sub_indx[i], sub_indx[j]);
+      }
+    }
+    C = D;
+  }
+
+  /*long crows = C.rows();
+  long ccols = C.cols();
+  std::cout << "after rm_cor_sbat crows: " << crows << " ccols: " << ccols << std::endl;
+  for (int i=0;i<ccols;i++) {
+      std::cout << "C(0,i):" << i << "  " << C(0,i) << std::endl;
+  }*/
+
+  // ccols = C.cols();
+  // for (int i=0;i<ccols;i++) {
+  //     std::cout << "removed C(0,i):" << i << "  " << C(0,i) << std::endl;
+  // }
+
+  SelfAdjointEigenSolver<MatrixXd> saes(C);
+  eigenval = saes.eigenvalues().cast<double>();
+  /* save out ld*/
+  /*
+  std::cout<<C.rows()<<"*"<<C.cols()<<std::endl;
+  FILE* bsefile=nullptr;
+  std::string ldfilename=atos(xh)+".ld.txt";
+  bsefile = fopen(ldfilename.c_str(), "w");
+  if (!(bsefile)) {
+      printf("Open error %s\n", ldfilename.c_str());
+      exit(1);
+  }
+  std::string outstr="";
+  for(int j=0;j<C.rows();j++)
+  {
+      for(int k=0;k<C.cols()-1;k++) outstr+=atos(C(j,k))+'\t';
+      outstr+=atos(C(j,C.rows()-1))+'\n';
+  }
+
+  if(fputs_checked(outstr.c_str(),bsefile))
+  {
+      printf("ERROR: in writing file %s .\n", ldfilename.c_str());
+      exit(EXIT_FAILURE);
+  }
+  fclose(bsefile);
+
+  std::cout<<eigenval<<std::endl;
+  */
+  /* end of saving*/
+
+  VectorXd zs_xz(sub_indx.size()), zs_yz(sub_indx.size());
+  for (int i = 0; i < sub_indx.size(); i++) {
+    zs_xz(i) = zxz4smr[sub_indx[i]];
+    zs_yz(i) = zyz4smr[sub_indx[i]];
+  }
+  MatrixXd xtx = zs_xz * zs_xz.transpose();
+  MatrixXd yty = zs_yz * zs_yz.transpose();
+  MatrixXd zz = yty.array() / xtx.array();
+  MatrixXd numerator = C.array() * (xtx + yty).array() - zz.array();
+  VectorXd zsq = zs_xz.array() * zs_xz.array() + zs_yz.array() * zs_yz.array();
+  MatrixXd denominator = (zsq * zsq.transpose()).array().sqrt();
+  C = numerator.array() / denominator.array();
+  SelfAdjointEigenSolver<MatrixXd> saesxy(C);
+  eigenvalxy = saesxy.eigenvalues().cast<double>();
+}
+
+void sbat_calcu_lambda(ldInfo* ldinfo, FILE* ldfptr, std::vector<std::uint32_t>& curId, VectorXd& eigenval,
+                       VectorXd& eigenvalxy, int& snp_count, double sbat_ld_cutoff, std::vector<int>& sub_indx,
+                       std::vector<double>& zxz4smr, std::vector<double>& zyz4smr) {
+  int m = snp_count;
+
+  std::vector<int> rm_ID1;
+  double R_cutoff = sbat_ld_cutoff;
+  int qi = 0;  // alternate index
+
+  // get indicator
+  fseek(ldfptr, 0L, SEEK_SET);
+  int indicator = readint(ldfptr);
+
+  MatrixXd C;
+  cor_calc(C, ldinfo, ldfptr, curId, indicator);
+
+  /*long bcrows = C.rows();
+  long bccols = C.cols();
+  std::cout << "before rm_cor_sbat crows: " << bcrows << " ccols: " << bccols << std::endl;
+  for (int bi=0;bi<bccols;bi++) {
+      std::cout << "C(0,bi):" << bi << "  " << C(0,bi) << std::endl;
+  }*/
+
+  if (sbat_ld_cutoff < 1) rm_cor_sbat(C, R_cutoff, m, rm_ID1, zxz4smr);
+  // Create new index
+  for (int i = 0; i < m; i++) {
+    if (rm_ID1.empty()) sub_indx.push_back(i);
+    else {
+      if (qi < rm_ID1.size() && rm_ID1[qi] == i) qi++;  // Skip removed snp
+      else sub_indx.push_back(i);
+    }
+  }
+
+  snp_count = (int)sub_indx.size();
+  if (sub_indx.size() < C.size()) {  // Build new matrix
+    MatrixXd D(sub_indx.size(), sub_indx.size());
+    for (int i = 0; i < sub_indx.size(); i++) {
+      for (int j = 0; j < sub_indx.size(); j++) {
+        D(i, j) = C(sub_indx[i], sub_indx[j]);
+      }
+    }
+    C = D;
+  }
+
+  // ccols = C.cols();
+  // for (int i=0;i<ccols;i++) {
+  //     std::cout << "removed C(0,i):" << i << "  " << C(0,i) << std::endl;
+  // }
+
+  SelfAdjointEigenSolver<MatrixXd> saes(C);
+  eigenval = saes.eigenvalues().cast<double>();
+  /* save out ld*/
+  /*
+  std::cout<<C.rows()<<"*"<<C.cols()<<std::endl;
+  FILE* bsefile=nullptr;
+  std::string ldfilename=atos(xh)+".ld.txt";
+  bsefile = fopen(ldfilename.c_str(), "w");
+  if (!(bsefile)) {
+      printf("Open error %s\n", ldfilename.c_str());
+      exit(1);
+  }
+  std::string outstr="";
+  for(int j=0;j<C.rows();j++)
+  {
+      for(int k=0;k<C.cols()-1;k++) outstr+=atos(C(j,k))+'\t';
+      outstr+=atos(C(j,C.rows()-1))+'\n';
+  }
+
+  if(fputs_checked(outstr.c_str(),bsefile))
+  {
+      printf("ERROR: in writing file %s .\n", ldfilename.c_str());
+      exit(EXIT_FAILURE);
+  }
+  fclose(bsefile);
+
+  std::cout<<eigenval<<std::endl;
+  */
+  /* end of saving*/
+
+  VectorXd zs_xz(sub_indx.size()), zs_yz(sub_indx.size());
+  for (int i = 0; i < sub_indx.size(); i++) {
+    zs_xz(i) = zxz4smr[sub_indx[i]];
+    zs_yz(i) = zyz4smr[sub_indx[i]];
+  }
+  MatrixXd xtx = zs_xz * zs_xz.transpose();
+  MatrixXd yty = zs_yz * zs_yz.transpose();
+  MatrixXd zz = yty.array() / xtx.array();
+  MatrixXd numerator = C.array() * (xtx + yty).array() - zz.array();
+  VectorXd zsq = zs_xz.array() * zs_xz.array() + zs_yz.array() * zs_yz.array();
+  MatrixXd denominator = (zsq * zsq.transpose()).array().sqrt();
+  C = numerator.array() / denominator.array();
+  SelfAdjointEigenSolver<MatrixXd> saesxy(C);
+  eigenvalxy = saesxy.eigenvalues().cast<double>();
+}
+
+double heidi_test(bInfo* bdata, std::vector<double>& slct_zsxz, std::vector<std::uint32_t>& slctId, long slct_maxid,
+                  double ld_top, double threshold, int m_hetero, std::vector<double>& slct_byz,
+                  std::vector<double>& slct_seyz, std::vector<double>& slct_bxz, std::vector<double>& slct_sexz,
+                  long& nsnp) {
+  VectorXd ld_v;
+  MatrixXd _X;
+  std::vector<int> sn_ids;
+  VectorXd tmp_zsxz(slct_zsxz.size());
+  for (int j = 0; j < slct_zsxz.size(); j++) tmp_zsxz(j) = slct_zsxz[j];
+
+  make_XMat(bdata, slctId, _X);
+  ld_calc_o2m(ld_v, slct_maxid, _X);
+  if (fabs(ld_top - 1) < 1e-6) get_square_idxes(sn_ids, tmp_zsxz, threshold);
+  else get_square_ldpruning_idxes(sn_ids, tmp_zsxz, threshold, ld_v, slct_maxid, ld_top);
+  if (sn_ids.size() < m_hetero) return -9;
+
+  VectorXd _byz, _seyz, _bxz, _sexz, _zsxz;
+  MatrixXd _X_heidi, _LD_heidi;
+  _byz.resize(sn_ids.size());
+  _seyz.resize(sn_ids.size());
+  _bxz.resize(sn_ids.size());
+  _sexz.resize(sn_ids.size());
+  _zsxz.resize(sn_ids.size());
+  _X_heidi.resize(_X.rows(), sn_ids.size());
+
+#pragma omp parallel for
+  for (int j = 0; j < sn_ids.size(); j++) {
+    _byz[j] = slct_byz[sn_ids[j]];
+    _seyz[j] = slct_seyz[sn_ids[j]];
+    _bxz[j] = slct_bxz[sn_ids[j]];
+    _sexz[j] = slct_sexz[sn_ids[j]];
+    _zsxz[j] = slct_zsxz[sn_ids[j]];
+    _X_heidi.col(j) = _X.col(sn_ids[j]);
+  }
+  _X.resize(0, 0);
+  cor_calc(_LD_heidi, _X_heidi);
+
+  _X_heidi.resize(0, 0);
+
+  nsnp = sn_ids.size();
+  double pdev = bxy_hetero3(_byz, _bxz, _seyz, _sexz, _zsxz, _LD_heidi, &nsnp);
+
+  return pdev;
+}
+
+int smr_setbased_test(bInfo* bdata, std::vector<std::uint32_t>& slctId, std::vector<double>& slct_bxz,
+                      std::vector<double>& slct_sexz, std::vector<double>& slct_byz, std::vector<double>& slct_seyz,
+                      double p_smr, double ld_top, double& set_pval_smr, double& set_pval_gwas, double& set_pval_eqtl,
+                      std::vector<std::string>& snp4msmr) {
+  /* step4: Filter out the SNPs with p-smr threshold and ld-pruning */
+  printf("Conducting multi-SNP SMR test...\n");
+  std::vector<std::uint32_t> Id4smr;
+  std::vector<double> bxz4smr;
+  std::vector<double> sexz4smr;
+  std::vector<double> byz4smr;
+  std::vector<double> seyz4smr;
+  std::vector<double> zxz4smr;
+  std::vector<double> zyz4smr;
+  double z_smr = sqrt(qchisq(p_smr, 1));
+  for (int j = 0; j < slctId.size(); j++) {
+    double ztmp = fabs(slct_bxz[j] / slct_sexz[j]);
+    if (ztmp >= z_smr) {
+      Id4smr.push_back(slctId[j]);
+      bxz4smr.push_back(slct_bxz[j]);
+      sexz4smr.push_back(slct_sexz[j]);
+      zxz4smr.push_back(slct_bxz[j] / slct_sexz[j]);
+      byz4smr.push_back(slct_byz[j]);
+      seyz4smr.push_back(slct_seyz[j]);
+      zyz4smr.push_back(slct_byz[j] / slct_seyz[j]);
+    }
+  }
+  int snp_count = (int)Id4smr.size();
+  printf("%ld SNPs passed the p-value threshold %6.2e and %ld SNPs are excluded.\n", Id4smr.size(), p_smr,
+         slctId.size() - Id4smr.size());
+  if (snp_count == 0) return -9;
+  /* step5: multiple-SNP SMR test */
+
+  VectorXd eigenval;
+  VectorXd eigenvalxy;
+  std::vector<int> sub_indx;
+  MatrixXd _X;
+  make_XMat(bdata, Id4smr, _X);  //_X: one row one individual, one column one SNP
+  double sbat_ld_cutoff = sqrt(ld_top);
+  sbat_calcu_lambda(_X, eigenval, eigenvalxy, snp_count, sbat_ld_cutoff, sub_indx, zxz4smr,
+                    zyz4smr);  // the index of slectId, snp_count can chage here
+  printf("%ld SNPs passed LD-square threshold %6.2f and %ld SNPs are excluded.\n", sub_indx.size(), ld_top,
+         Id4smr.size() - sub_indx.size());
+  std::vector<double> zsxysq_slct(sub_indx.size());
+  double chisq_zy = 0;
+  double chisq_zx = 0;
+  for (int j = 0; j < sub_indx.size(); j++) {
+    double z1 = byz4smr[sub_indx[j]] / seyz4smr[sub_indx[j]];
+    double z2 = bxz4smr[sub_indx[j]] / sexz4smr[sub_indx[j]];
+    chisq_zy += z1 * z1;
+    chisq_zx += z2 * z2;
+    zsxysq_slct[j] = z1 * z1 * z2 * z2 / (z1 * z1 + z2 * z2);
+  }
+  double chisq_o = 0;
+  for (int j = 0; j < sub_indx.size(); j++) chisq_o += zsxysq_slct[j];
+  for (int j = 0; j < sub_indx.size(); j++) snp4msmr.push_back(bdata->_snp_name[bdata->_include[Id4smr[sub_indx[j]]]]);
+
+  /* save out byz,seyz,bxz,sexz*/
+  /*
+  FILE* bsefile=nullptr;
+  std::string bsefilename=atos(xh)+".bse.txt";
+  bsefile = fopen(bsefilename.c_str(), "w");
+  if (!(bsefile)) {
+      printf("Open error %s\n", bsefilename.c_str());
+      exit(1);
+  }
+   std::string outstr="";
+  for(int j=0;j<sub_indx.size();j++)
+  {
+       outstr+=atos(byz4smr[sub_indx[j]])+'\t'+atos(seyz4smr[sub_indx[j]])+'\t'+atos(bxz4smr[sub_indx[j]])+'\t'+atos(sexz4smr[sub_indx[j]])+'\n';
+  }
+
+  if(fputs_checked(outstr.c_str(),bsefile))
+  {
+      printf("ERROR: in writing file %s .\n", bsefilename.c_str());
+      exit(EXIT_FAILURE);
+  }
+  fclose(bsefile);
+  xh++;
+   */
+  /* end of saving*/
+  printf("%ld SNPs are included in the multi-SNP SMR test.\n", sub_indx.size());
+  if (sub_indx.size() == 1) {
+    set_pval_smr = pchisq(chisq_o, 1.0);
+    set_pval_gwas = pchisq(chisq_zy, 1.0);
+    set_pval_eqtl = pchisq(chisq_zx, 1.0);
+
+  } else {
+    set_pval_smr = chisq_o < 1e-8 ? 1 : pchisqsum(chisq_o, eigenval);
+    set_pval_gwas = chisq_zy < 1e-8 ? 1 : pchisqsum(chisq_zy, eigenval);
+    set_pval_eqtl = chisq_zx < 1e-8 ? 1 : pchisqsum(chisq_zx, eigenval);
+  }
+  return snp_count;
+}
+
+int smr_setbased_test(ldInfo* ldinfo, FILE* ldfptr, eqtlInfo* esdata, std::vector<std::uint32_t>& slctId,
+                      std::vector<double>& slct_bxz, std::vector<double>& slct_sexz, std::vector<double>& slct_byz,
+                      std::vector<double>& slct_seyz, double p_smr, double ld_top, double& set_pval_smr,
+                      double& set_pval_gwas, double& set_pval_eqtl, std::vector<std::string>& snp4msmr) {
+  /* step4: Filter out the SNPs with p-smr threshold and ld-pruning */
+  // printf("Conducting multi-SNP SMR test...\n");
+  std::vector<std::uint32_t> Id4smr;
+  std::vector<double> bxz4smr;
+  std::vector<double> sexz4smr;
+  std::vector<double> byz4smr;
+  std::vector<double> seyz4smr;
+  std::vector<double> zxz4smr;
+  std::vector<double> zyz4smr;
+  double z_smr = sqrt(qchisq(p_smr, 1));
+  for (int j = 0; j < slctId.size(); j++) {
+    double ztmp = fabs(slct_bxz[j] / slct_sexz[j]);
+    if (ztmp >= z_smr) {
+      Id4smr.push_back(slctId[j]);
+      bxz4smr.push_back(slct_bxz[j]);
+      sexz4smr.push_back(slct_sexz[j]);
+      zxz4smr.push_back(slct_bxz[j] / slct_sexz[j]);
+      byz4smr.push_back(slct_byz[j]);
+      seyz4smr.push_back(slct_seyz[j]);
+      zyz4smr.push_back(slct_byz[j] / slct_seyz[j]);
+    }
+  }
+  int snp_count = (int)Id4smr.size();
+  // printf("%ld SNPs passed the p-value threshold %6.2e and %ld SNPs are excluded.\n",Id4smr.size(),
+  // p_smr,slctId.size()-Id4smr.size());
+  if (snp_count == 0) return -9;
+  /* step5: multiple-SNP SMR test */
+
+  VectorXd eigenval;
+  VectorXd eigenvalxy;
+  std::vector<int> sub_indx;
+  double sbat_ld_cutoff = sqrt(ld_top);
+
+  sbat_calcu_lambda(ldinfo, ldfptr, Id4smr, eigenval, eigenvalxy, snp_count, sbat_ld_cutoff, sub_indx, zxz4smr,
+                    zyz4smr);
+  // printf("%ld SNPs passed LD-square threshold %6.2f and %ld SNPs are excluded.\n",sub_indx.size(),
+  // ld_top,Id4smr.size()-sub_indx.size());
+  std::vector<double> zsxysq_slct(sub_indx.size());
+  double chisq_zy = 0;
+  double chisq_zx = 0;
+  for (int j = 0; j < sub_indx.size(); j++) {
+    double z1 = byz4smr[sub_indx[j]] / seyz4smr[sub_indx[j]];
+    double z2 = bxz4smr[sub_indx[j]] / sexz4smr[sub_indx[j]];
+    chisq_zy += z1 * z1;
+    chisq_zx += z2 * z2;
+    zsxysq_slct[j] = z1 * z1 * z2 * z2 / (z1 * z1 + z2 * z2);
+  }
+  double chisq_o = 0;
+  for (int j = 0; j < sub_indx.size(); j++) {
+    chisq_o += zsxysq_slct[j];
+    snp4msmr.push_back(esdata->_esi_rs[Id4smr[sub_indx[j]]]);
+  }
+
+  /* save out byz,seyz,bxz,sexz*/
+  /*
+  FILE* bsefile=nullptr;
+  std::string bsefilename=atos(xh)+".bse.txt";
+  bsefile = fopen(bsefilename.c_str(), "w");
+  if (!(bsefile)) {
+      printf("Open error %s\n", bsefilename.c_str());
+      exit(1);
+  }
+   std::string outstr="";
+  for(int j=0;j<sub_indx.size();j++)
+  {
+       outstr+=atos(byz4smr[sub_indx[j]])+'\t'+atos(seyz4smr[sub_indx[j]])+'\t'+atos(bxz4smr[sub_indx[j]])+'\t'+atos(sexz4smr[sub_indx[j]])+'\n';
+  }
+
+  if(fputs_checked(outstr.c_str(),bsefile))
+  {
+      printf("ERROR: in writing file %s .\n", bsefilename.c_str());
+      exit(EXIT_FAILURE);
+  }
+  fclose(bsefile);
+  xh++;
+   */
+  /* end of saving*/
+  // printf("%ld SNPs are included in the multi-SNP SMR test.\n",sub_indx.size());
+  if (sub_indx.size() == 1) {
+    set_pval_smr = pchisq(chisq_o, 1.0);
+    set_pval_gwas = pchisq(chisq_zy, 1.0);
+    set_pval_eqtl = pchisq(chisq_zx, 1.0);
+
+  } else {
+    set_pval_smr = chisq_o < 1e-8 ? 1 : pchisqsum(chisq_o, eigenval);
+    set_pval_gwas = chisq_zy < 1e-8 ? 1 : pchisqsum(chisq_zy, eigenval);
+    set_pval_eqtl = chisq_zx < 1e-8 ? 1 : pchisqsum(chisq_zx, eigenval);
+  }
+  return snp_count;
+}
+
+void ssmr_heidi_func(std::vector<SMRRLT>& smrrlts, char* outFileName, bInfo* bdata, gwasData* gdata, eqtlInfo* esdata,
+                     int cis_itvl, bool heidioffFlag, double heidiskipthresh, const char* refSNP, double p_hetero,
+                     double ld_top, int m_hetero, double p_smr, double threshpsmrest, double ld_min, int opt_hetero,
+                     int expanWind, bool sampleoverlap, double pmecs, int minCor, double ld_top_multi) {
+  std::vector<std::string> set_name;
+  std::vector<std::vector<std::string>> snpset;
+  std::vector<int> gene_chr, gene_bp1, gene_bp2;
+  double thresh_heidi = chi_val(1, p_hetero), theta = 0;
+
+  std::cout << std::endl << "Performing multi-SNP based SMR analysis..... " << std::endl;
+  float progr0 = 0.0, progr1;
+  progress_print(progr0);
+
+  cis_itvl = cis_itvl * 1000;
+  if (expanWind != -9) {
+    expanWind = expanWind * 1000;
+    if (expanWind > cis_itvl) {
+      cis_itvl = expanWind;
+      printf("Cis-region window size is extended to %dKb.\n", cis_itvl);
+    }
+  }
+
+  FILE *smr = nullptr, *glst = nullptr, *setlst = nullptr;
+  long write_count = 0;
+  std::string smrfile = "", setlstfile = "", genelstfile = "", outstr = "";
+  if (outFileName != nullptr) {
+    setlstfile = std::string(outFileName) + ".snps4msmr.list";
+    setlst = fopen(setlstfile.c_str(), "w");
+    if (!(setlst)) {
+      printf("Open error %s\n", setlstfile.c_str());
+      exit(1);
+    }
+
+    genelstfile = std::string(outFileName) + ".prbregion4msmr.list";
+    glst = fopen(genelstfile.c_str(), "w");
+    if (!(glst)) {
+      printf("Open error %s\n", genelstfile.c_str());
+      exit(1);
+    }
+
+    smrfile = std::string(outFileName) + ".msmr";
+    smr = fopen(smrfile.c_str(), "w");
+    if (!(smr)) {
+      printf("Open error %s\n", smrfile.c_str());
+      exit(1);
+    }
+    outstr =
+        "probeID\tProbeChr\tGene\tProbe_bp\ttopSNP\ttopSNP_chr\ttopSNP_bp\tA1\tA2\tFreq\tb_GWAS\tse_GWAS\tp_GWAS\tb_"
+        "eQTL\tse_eQTL\tp_eQTL\tb_SMR\tse_SMR\tp_SMR\tp_SMR_multi\tp_HEIDI\tnsnp_HEIDI\n";
+    if (fputs_checked(outstr.c_str(), smr)) {
+      printf("ERROR: in writing file %s .\n", smrfile.c_str());
+      exit(EXIT_FAILURE);
+    }
+  } else {
+    smrrlts.clear();
+  }
+
+  std::map<std::string, int>::iterator iter;
+  SMRWK smrwk;
+  for (int ii = 0; ii < esdata->_include.size(); ii++) {
+    progr1 = 1.0 * ii / esdata->_include.size();
+    if (progr1 - progr0 - 0.05 > 1e-6 || ii + 1 == esdata->_include.size()) {
+      if (ii + 1 == esdata->_include.size()) progr1 = 1.0;
+      progress_print(progr1);
+      progr0 = progr1;
+    }
+    int i = esdata->_include[ii];
+    int probebp = esdata->_epi_bp[i];
+    int probechr = esdata->_epi_chr[i];
+    std::string probename = esdata->_epi_prbID[i];
+    std::string probegene = esdata->_epi_gene[i];
+    char probeorien = esdata->_epi_orien[i];
+    init_smr_wk(&smrwk);
+    smrwk.cur_prbidx = i;
+    /* step1: get cis-eQTLs */
+    printf("\nInitiating the workspace of probe %s for multi-SNP SMR analysis....\n", probename.c_str());
+    long maxid = fill_smr_wk(bdata, gdata, esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+    if (refSNP != nullptr && maxid == -9) {
+      printf("WARNING: can't find target SNP %s for probe %s.\n", refSNP, probename.c_str());
+      continue;
+    }  // ref heidi SNP is not in selected SNPs
+    if (smrwk.bxz.size() == 0) {
+      printf("WARNING: no SNP fetched for probe %s.\n", probename.c_str());
+      continue;
+    }
+    printf("%ld SNPs are included from the cis-region of the probe %s.\n", smrwk.bxz.size(), probename.c_str());
+    // now if you sepcify reference SNP, maxid point to this SNP, otherwise maxid is -9
+    /* step2: get top-SNP */
+    printf("Checking the top-SNP in the region....\n");
+    Map<VectorXd> ei_bxz(&smrwk.bxz[0], smrwk.bxz.size());
+    Map<VectorXd> ei_sexz(&smrwk.sexz[0], smrwk.sexz.size());
+    if (sampleoverlap) {
+      printf("Estimating the correlation ...\n");
+      double z2mecs = qchisq(pmecs, 1);
+      double zmecs = sqrt(z2mecs);
+      std::vector<double> zxz, zyz;
+      for (int k = 0; k < smrwk.bxz.size(); k++) {
+        double z1 = smrwk.bxz[k] / smrwk.sexz[k];
+        double z2 = smrwk.byz[k] / smrwk.seyz[k];
+        if (fabs(z1) < zmecs && fabs(z2) < zmecs) {
+          zxz.push_back(z1);
+          zyz.push_back(z2);
+        }
+      }
+      if (zxz.size() < minCor) {
+        printf(
+            "WARNING: less than %d common SNPs obtained from the cis-region of probe %s at a p-value threshold "
+            "%5.2e.\n ",
+            minCor, probename.c_str(), pmecs);
+        printf("probe %s is skipped.\n ", probename.c_str());
+        continue;
+      } else {
+        theta = cor(zxz, zyz);
+        printf("The estimated correlation is %f.\n", theta);
+      }
+    }
+    VectorXd zsxz;
+    zsxz = ei_bxz.array() / ei_sexz.array();
+    if (refSNP == nullptr)
+      maxid = max_abs_id(zsxz);  // now maxid point to the sig eQTL SNP or ref SNP in the new datastruct(not the raw).
+    double pxz_val = pchisq(zsxz[maxid] * zsxz[maxid], 1);
+    // double computing, consistency should be checked
+    for (int tid = 0; tid < zsxz.size(); tid++) {
+      if (fabs(zsxz(tid) - smrwk.zxz[tid]) > 1e-3) {
+        printf("ERROR: zxz not consistent %f vs %f. please report this.\n", zsxz(tid), smrwk.zxz[tid]);
+        exit(EXIT_FAILURE);
+      }
+    }
+    std::string topsnpname = smrwk.rs[maxid];
+    printf("The top SNP of probe %s is %s with p-value %e.\n", probename.c_str(), topsnpname.c_str(), pxz_val);
+    if (refSNP == nullptr && pxz_val > p_smr) {
+      printf("WARNING: no SNP passed the p-value threshold %e for Multiple-SNP SMR analysis for probe %s.\n", p_smr,
+             probename.c_str());
+      continue;
+    } else {
+      printf("Conducting multi-SNP SMR and HEIDI test for probe %s...\n", probename.c_str());
+    }
+    // std::cout<<maxid<<":"<<topsnpname<<":"<<esdata._esi_rs[smrwk.curId[maxid]]<<":"<<bdata._snp_name[bdata._include[smrwk.curId[maxid]]]<<":"<<gdata.snpName[smrwk.curId[maxid]]<<std::endl;
+    /* step3: extract SNPs around the --set-wind around sig (or ref) SNP */
+    if (expanWind != -9) printf("Extracting SNPs in a specified window around top-SNP/ref-SNP....\n");
+    else printf("Extracting SNPs in the cis-region....\n");
+    std::vector<std::uint32_t> slctId;
+    std::vector<int> slct_bpsnp, slct_snpchr;
+    std::vector<double> slct_bxz, slct_sexz, slct_byz, slct_seyz, slct_zsxz, slct_zxz, slct_pyz,
+        slct_freq;  // slct_zsxz,slct_zxz would be removed one of them
+    std::vector<std::string> slct_snpName, slct_a1, slct_a2;
+    long slct_maxid = -9;
+    if (expanWind != -9) {
+      for (int j = 0; j < zsxz.size(); j++) {
+        int maxid_bp = smrwk.bpsnp[maxid];
+        int tmplower = maxid_bp - expanWind > 0 ? maxid_bp - expanWind : 0;
+        int tmpupper = maxid_bp + expanWind;
+        if (smrwk.bpsnp[j] >= tmplower && smrwk.bpsnp[j] <= tmpupper) {
+          slctId.push_back(smrwk.curId[j]);  // for get X
+          slct_bxz.push_back(smrwk.bxz[j]);
+          slct_sexz.push_back(smrwk.sexz[j]);
+          slct_byz.push_back(smrwk.byz[j]);
+          slct_seyz.push_back(smrwk.seyz[j]);
+          slct_zsxz.push_back(zsxz(j));
+          slct_snpName.push_back(smrwk.rs[j]);
+          if (j == maxid) slct_maxid = slctId.size() - 1;
+          slct_zxz.push_back(smrwk.zxz[j]);
+          slct_pyz.push_back(smrwk.pyz[j]);
+          slct_bpsnp.push_back(smrwk.bpsnp[j]);
+          slct_snpchr.push_back(smrwk.snpchrom[j]);
+          slct_a1.push_back(smrwk.allele1[j]);
+          slct_a2.push_back(smrwk.allele2[j]);
+          slct_freq.push_back(smrwk.freq[j]);
+        }
+      }
+    } else {
+      slctId.swap(smrwk.curId);
+      slct_bxz.swap(smrwk.bxz);
+      slct_sexz.swap(smrwk.sexz);
+      slct_byz.swap(smrwk.byz);
+      slct_seyz.swap(smrwk.seyz);
+      slct_snpName.swap(smrwk.rs);
+      slct_maxid = maxid;
+      for (int j = 0; j < slct_bxz.size(); j++) slct_zsxz.push_back(zsxz(j));
+      slct_zxz.swap(smrwk.zxz);
+      slct_pyz.swap(smrwk.pyz);
+      slct_bpsnp.swap(smrwk.bpsnp);
+      slct_snpchr.swap(smrwk.snpchrom);
+      slct_a1.swap(smrwk.allele1);
+      slct_a2.swap(smrwk.allele2);
+      slct_freq.swap(smrwk.freq);
+    }
+
+    int out_raw_id = slctId[slct_maxid];
+    double bxz_max = slct_bxz[slct_maxid];
+    double sexz_max = slct_sexz[slct_maxid];
+    double byz_max = slct_byz[slct_maxid];
+    double seyz_max = slct_seyz[slct_maxid];
+    double bxy_max = byz_max / bxz_max;
+    double sexy_max = sqrt((seyz_max * seyz_max * bxz_max * bxz_max + sexz_max * sexz_max * byz_max * byz_max) /
+                           (bxz_max * bxz_max * bxz_max * bxz_max));
+    double chisqxy = bxy_max * bxy_max / (sexy_max * sexy_max);
+    double zsxz_max = bxz_max / sexz_max;
+    double zsyz_max = byz_max / seyz_max;
+    double pxz_max = pchisq(zsxz_max * zsxz_max, 1);
+    double pyz_max = pchisq(zsyz_max * zsyz_max, 1);
+    double pxy_max = pchisq(chisqxy, 1);
+    // std::cout<<slct_maxid<<":"<<slct_snpName[slct_maxid]<<std::endl;
+    printf("%ld SNPs are included into SMR and HEIDI test.\n", slctId.size());
+
+    double set_pval_smr = -9;
+    double set_pval_gwas = -9;
+    double set_pval_eqtl = -9;
+    std::vector<std::string> snp4msmr;
+    int snp_count = smr_setbased_test(bdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr, ld_top_multi,
+                                      set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+    if (snp_count == -9) continue;
+
+    if (outFileName != nullptr) {
+      /* output snp set list*/
+      std::string setstr = probename + '\n';
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (int j = 0; j < snp4msmr.size(); j++) {
+        setstr = snp4msmr[j] + '\n';
+        if (fputs_checked(setstr.c_str(), setlst)) {
+          printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+          exit(EXIT_FAILURE);
+        }
+      }
+      setstr = "end\n";
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      /* end of output */
+
+      /* output gene list */
+      int Lbp = *std::min_element(slct_bpsnp.begin(), slct_bpsnp.end());
+      int Rbp = *std::max_element(slct_bpsnp.begin(), slct_bpsnp.end());
+      std::string gstr = atos(probechr) + "\t" + atos(Lbp) + "\t" + atos(Rbp) + "\t" + probename + "\n";
+      if (fputs_checked(gstr.c_str(), glst)) {
+        printf("ERROR: in writing file %s .\n", genelstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      /* end of output */
+    }
+    /* step6: HEIDI test */
+    long nsnp = -9;
+    double pdev = -9;
+    smrwk.curId.swap(slctId);
+    smrwk.bxz.swap(slct_bxz);
+    smrwk.sexz.swap(slct_sexz);
+    smrwk.byz.swap(slct_byz);
+    smrwk.seyz.swap(slct_seyz);
+    smrwk.rs.swap(slct_snpName);
+    smrwk.zxz.swap(slct_zsxz);
+    smrwk.allele1.swap(slct_a1);
+    smrwk.allele2.swap(slct_a2);
+    smrwk.pyz.swap(slct_pyz);
+    smrwk.bpsnp.swap(slct_bpsnp);
+    smrwk.snpchrom.swap(slct_snpchr);
+    smrwk.freq.swap(slct_freq);
+
+    if (!heidioffFlag && pxy_max < heidiskipthresh) {
+      printf("Conducting HEIDI test...\n");
+      pdev =
+          heidi_test_new(bdata, &smrwk, ld_top, thresh_heidi, m_hetero, nsnp, ld_min, opt_hetero, sampleoverlap, theta);
+      printf("HEIDI test complete.\n");
+    } else {
+      printf("skip HEIDI test for probe %s\n", probename.c_str());
+    }
+    if (outFileName != nullptr) {
+      outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname + '\t' +
+               atos(esdata->_esi_chr[out_raw_id]) + '\t' + atos(esdata->_esi_bp[out_raw_id]) + '\t' +
+               esdata->_esi_allele1[out_raw_id] + '\t' + esdata->_esi_allele2[out_raw_id] + '\t' +
+               atos(bdata->_mu[bdata->_include[out_raw_id]] / 2) + '\t';
+      outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t';
+      outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t';
+      outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + dtos(set_pval_smr) + '\t' +
+                (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp + 1) : "NA") + '\n';
+      if (fputs_checked(outstr.c_str(), smr)) {
+        printf("ERROR: in writing file %s .\n", smrfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      write_count++;
+    } else {
+      SMRRLT currlt;
+      currlt.ProbeID = probename;
+      currlt.ProbeChr = probechr;
+      currlt.Gene = probegene;
+      currlt.Probe_bp = probebp;
+      currlt.Orien = probeorien;
+      currlt.SNP = topsnpname;
+      currlt.SNP_Chr = esdata->_esi_chr[out_raw_id];
+      currlt.SNP_bp = esdata->_esi_bp[out_raw_id];
+      currlt.A1 = esdata->_esi_allele1[out_raw_id];
+      currlt.A2 = esdata->_esi_allele2[out_raw_id];
+      currlt.Freq = bdata->_mu[bdata->_include[out_raw_id]] / 2;
+      currlt.b_GWAS = byz_max;
+      currlt.se_GWAS = seyz_max;
+      currlt.p_GWAS = pyz_max;
+      currlt.b_eQTL = bxz_max;
+      currlt.se_eQTL = sexz_max;
+      currlt.p_eQTL = pxz_val;
+      currlt.b_SMR = bxy_max;
+      currlt.se_SMR = sexy_max;
+      currlt.p_SMR = pxy_max;
+      currlt.p_SSMR = set_pval_smr;
+      currlt.p_HET = pdev;
+      currlt.nsnp = (int)nsnp;
+      smrrlts.push_back(currlt);
+    }
+  }
+  if (outFileName != nullptr) {
+    std::cout << "\nMultiple-SNP SMR and HEIDI analyses completed.\nSMR and heterogeneity analysis results of "
+              << write_count << " sets have been saved in the file [" + smrfile + "]." << std::endl;
+    std::cout << "SNP sets included in multi-SNP SMR have been saved in the file [" + setlstfile + "]." << std::endl;
+    fclose(smr);
+    fclose(setlst);
+    fclose(glst);
+  }
+  free_gwas_data(gdata);
+}
+void smr_multipleSNP(char* outFileName, char* bFileName, char* bldFileName, char* gwasFileName, char* eqtlFileName,
+                     double maf, char* indilstName, char* snplstName, char* problstName, bool bFlag, double p_hetero,
+                     double ld_top, int m_hetero, int opt_hetero, char* indilst2remove, char* snplst2exclde,
+                     char* problst2exclde, double p_smr, char* refSNP, bool heidioffFlag, double heidiskipthresh,
+                     int cis_itvl, char* genelistName, int chr, int prbchr, char* prbname, char* fromprbname,
+                     char* toprbname, int prbWind, int fromprbkb, int toprbkb, bool prbwindFlag, char* genename,
+                     int snpchr, char* snprs, char* fromsnprs, char* tosnprs, int snpWind, int fromsnpkb, int tosnpkb,
+                     bool snpwindFlag, bool cis_flag, char* setlstName, char* geneAnnoFileName, int expanWind,
+                     double ld_min, double threshpsmrest, bool sampleoverlap, double pmecs, int minCor,
+                     double ld_top_multi, double afthresh, double percenthresh, bool enableGwasComments) {
+  double theta = 0;
+  setNbThreads(thread_num);
+
+  bInfo bdata;
+  ldInfo ldinfo;
+  FILE* bld = nullptr;
+  gwasData gdata;
+  eqtlInfo esdata;
+  double threshold = chi_val(1, p_hetero);
+  // if(bFileName == nullptr ) throw("Error: please input Plink file for SMR analysis by the flag --bfile.");
+  if (gwasFileName == nullptr)
+    throw("Error: please input GWAS summary data for SMR analysis by the flag --gwas-summary.");
+  if (eqtlFileName == nullptr)
+    throw("Error: please input eQTL summary data for SMR analysis by the flag --eqtl-summary.");
+  if (ld_min > ld_top) {
+    printf("ERROR: --ld-min %f is larger than --ld-top %f.\n", ld_min, ld_top);
+    exit(EXIT_FAILURE);
+  }
+
+  long int readGwasStart = time(nullptr);
+
+  read_gwas_data(&gdata, gwasFileName, enableGwasComments);
+
+  long int readGwasEnd = time(nullptr);
+  long int readGwasUsed = readGwasEnd - readGwasStart;
+  std::cout << "read gwas computation time:" << readGwasUsed << std::endl;
+
+  if (snpchr != 0) {
+    read_esifile_by_chr(&esdata, std::string(eqtlFileName) + ".esi", snpchr);
+  } else {
+    read_esifile(&esdata, std::string(eqtlFileName) + ".esi");
+  }
+
+  long int readEsiEnd = time(nullptr);
+  long int readEsiUsed = readEsiEnd - readGwasEnd;
+  std::cout << "read esi computation time:" << readEsiUsed << std::endl;
+
+  esi_man(&esdata, snplstName, chr, snpchr, snprs, fromsnprs, tosnprs, snpWind, fromsnpkb, tosnpkb, snpwindFlag, false,
+          cis_itvl, prbname);
+  if (snplst2exclde != nullptr) exclude_eqtl_snp(&esdata, snplst2exclde);
+
+  // long int esimanEnd = time(nullptr);
+  // long int esimanUsed = esimanEnd - readEsiEnd;
+  // std::cout << "esi man computation time:" << esimanUsed << std::endl;
+
+  // 记录当前chr，用于后面过滤probe
+  // long int curchr = 0;
+
+  if (bFileName) {
+    long int readBFileStart = time(nullptr);
+
+    read_famfile(&bdata, std::string(bFileName) + ".fam");
+    if (indilstName != nullptr) keep_indi(&bdata, indilstName);
+    if (indilst2remove != nullptr) remove_indi(&bdata, indilst2remove);
+
+    long int readFamEnd = time(nullptr);
+    long int readFamUsed = readFamEnd - readBFileStart;
+    std::cout << "read fam computation time:" << readFamUsed << std::endl;
+
+    read_bimfile(&bdata, std::string(bFileName) + ".bim");
+    if (snplstName != nullptr) extract_snp(&bdata, snplstName);
+    if (snplst2exclde != nullptr) exclude_snp(&bdata, snplst2exclde);
+
+    long int readBimEnd = time(nullptr);
+    long int readBimUsed = readBimEnd - readFamEnd;
+    std::cout << "read bim computation time:" << readBimUsed << std::endl;
+
+    allele_check(&bdata, &gdata, &esdata);
+
+    long int alleleCheckEnd = time(nullptr);
+    long int alleleCheckUsed = alleleCheckEnd - readBimEnd;
+    std::cout << "allele check computation time:" << alleleCheckUsed << std::endl;
+
+    read_bedfile(&bdata, std::string(bFileName) + ".bed");
+
+    long int readBedEnd = time(nullptr);
+    long int readBedUsed = readBedEnd - alleleCheckEnd;
+    std::cout << "read bed computation time:" << readBedUsed << std::endl;
+
+    if (bdata._mu.empty()) calcu_mu(&bdata);
+
+    long int calcumuEnd = time(nullptr);
+    long int calcumuUsed = calcumuEnd - readBedEnd;
+    std::cout << "calcumu computation time:" << calcumuUsed << std::endl;
+
+    if (maf > 0) {
+      filter_snp_maf(&bdata, maf);
+      update_geIndx(&bdata, &gdata, &esdata);
+    }
+    if (forcefrqck) {
+      double prop = freq_check(&bdata, &gdata, &esdata, afthresh, percenthresh);
+      if (prop > percenthresh) {
+        printf(
+            "ERROR: the analysis stopped because more than %0.2f%% of the SNPs were removed by the allele frequency "
+            "difference check. You can change the proportion threshold by the flag --diff-freq-prop.\n",
+            100 * percenthresh);
+        exit(EXIT_FAILURE);
+      }
+    }
+
+    // if (bdata._chr.size() > 0 ) {
+    //     curchr = bdata._chr[0];
+    // }
+
+    long int readBFileEnd = time(nullptr);
+    long int bFileTimeUsed = readBFileEnd - readBFileStart;
+    std::cout << "read bfile computation time:" << bFileTimeUsed << std::endl;
+
+  } else {
+    // Read "<inputname>.esi" and "<inputname>.bld"
+
+    // long int readBldStart = time(nullptr);
+
+    char inputname[FNAMESIZE];
+    memcpy(inputname, bldFileName, strlen(bldFileName) + 1);
+    char* suffix = inputname + strlen(bldFileName);
+    memcpy(suffix, ".esi", 5);
+    read_ld_esifile(&ldinfo, inputname);
+    ld_esi_man(&ldinfo, snplstName, snplst2exclde, chr, snprs, fromsnprs, tosnprs, snpWind, false, fromsnpkb, tosnpkb,
+               nullptr);
+    if (ldinfo._esi_include.size() == 0) {
+      printf("Error: no SNP included.\n");
+      exit(EXIT_FAILURE);
+    }
+    allele_check(&ldinfo, &gdata, &esdata, maf, afthresh, percenthresh);
+
+    // std::cout << "after allele_check, ldinfo status:" << std::endl;
+    // std::cout << "ldinfo->_esi_include.size(): " << ldinfo._esi_include.size() << std::endl;
+    // std::cout << "ldinfo->_esi_rs.size(): " << ldinfo._esi_rs.size() << std::endl;
+    // std::cout << "ldinfo->_esi_freq.size(): " << ldinfo._esi_freq.size() << std::endl;
+    // std::cout << "ldinfo->_esi_rs[0]: " << ldinfo._esi_rs[0] << std::endl;
+    // std::cout << "ldinfo->_esi_freq[0]: " << ldinfo._esi_freq[0] << std::endl;
+
+    memcpy(suffix, ".bld", 5);
+    std::vector<int> headers;
+    headers.resize(RESERVEDUNITS);
+    bld = fopen(inputname, "rb");
+    if (bld == nullptr) {
+      printf("Error: can't open file %s.\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+    if (fread(&headers[0], sizeof(int), RESERVEDUNITS, bld) < 1) {
+      printf("ERROR: File %s read failed!\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+    int indicator = headers[0];
+    if (indicator == 0) printf("\nReading ld r from binary file %s...\n", inputname);
+    else printf("\nReading ld r-squared from binary file %s...\n", inputname);
+    std::uint64_t valnum = readuint64(bld), colNum = ldinfo._snpNum + 1;
+    std::uint64_t cur_pos = ftell(bld);
+    fseek(bld, 0L, SEEK_END);
+    std::uint64_t size_file = ftell(bld);
+    fseek(bld, cur_pos, SEEK_SET);
+    if (size_file - (RESERVEDUNITS * sizeof(int) + sizeof(std::uint64_t) + colNum * sizeof(std::uint64_t) +
+                     valnum * sizeof(float)) !=
+        0) {
+      printf("ERROR: File %s is broken!\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+    ldinfo._cols.resize(colNum);
+    if (fread(&ldinfo._cols[0], sizeof(std::uint64_t), colNum, bld) < 1) {
+      printf("ERROR: File %s read failed!\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+
+    // long int readBldEnd = time(nullptr);
+    // long int bldTimeUsed = readBldEnd - readBldStart;
+
+    // std::cout << "read bld computation time:" << bldTimeUsed << std::endl;
+
+    // if(ldinfo._esi_chr.size() > 0) {
+    //     curchr = ldinfo._esi_chr[0];
+    // }
+  }
+
+  // std::cout << "curchr: " << curchr << std::endl;
+
+  // long int updateGwasStart = time(nullptr);
+
+  update_gwas(&gdata);
+
+  // long int updateGwasEnd = time(nullptr);
+  // long int updateGwasUsed = updateGwasEnd - updateGwasStart;
+
+  // std::cout << "update gwas computation time:" << updateGwasUsed << std::endl;
+
+  /*
+  //print bdata
+  std::cout << "bdata top 20 items" << std::endl;
+  for (int i=0;i<20;i++) {
+      std::cout << bdata._chr[i] << " " << bdata._snp_name[i] << " " << bdata._genet_dst[i] << " " << bdata._bp[i] << "
+  " << bdata._allele1[i] << std::endl;
+  }
+
+  std::cout << "gdata.snpName.size:" << gdata.snpName.size() << std::endl;
+  std::cout << "gdata.snpBp.size:" << gdata.snpBp.size() << std::endl;
+
+
+  //print gwas data
+  std::cout << "gdata top 20 items" << std::endl;
+  for (int i=0;i<20;i++) {
+      //std::cout << gdata.snpName[i] << " " << gdata.snpBp[i] << " " << gdata.allele_1[i] << " " << gdata.freq[i] << "
+  " << gdata.pvalue[i] << std::endl; std::cout << gdata.snpName[i] << std::endl;
+      //std::cout << gdata.snpBp[i] << std::endl;
+      std::cout << gdata.allele_1[i] << std::endl;
+      std::cout << gdata.freq[i] << std::endl;
+      std::cout << gdata.pvalue[i] << std::endl;
+  }
+  */
+
+  long int readeQTLStart = time(nullptr);
+
+  std::cout << "Reading eQTL summary data..." << std::endl;
+  read_epifile(&esdata, std::string(eqtlFileName) + ".epi");
+
+  epi_man(&esdata, problstName, genelistName, chr, prbchr, prbname, fromprbname, toprbname, prbWind, fromprbkb, toprbkb,
+          prbwindFlag, genename);
+
+  if (problst2exclde != nullptr) exclude_prob(&esdata, problst2exclde);
+  read_besdfile(&esdata, std::string(eqtlFileName) + ".besd");
+
+  if (esdata._rowid.empty() && esdata._bxz.empty()) {
+    printf("No data included from %s in the analysis.\n", eqtlFileName);
+    exit(ERROR_EQTL_NO_DATA);
+  }
+
+  long int readeQTLEnd = time(nullptr);
+  long int readeQTLUsed = readeQTLEnd - readeQTLStart;
+
+  std::cout << "read eQTL computation time:" << readeQTLUsed << std::endl;
+
+  /*
+  //print esdata
+  std::cout << "esdata top 20 items" << std::endl;
+  std::cout << "esdata._epi_prbID.size: " <<  esdata._epi_prbID.size() << std::endl;
+  for (int i=0;i<20;i++) {
+      //esi
+      std::cout << esdata._esi_chr[i] << " " << esdata._esi_rs[i] << " " << esdata._esi_gd[i] << " " <<
+  esdata._esi_bp[i]<< std::endl; std::cout << esdata._esi_allele1[i] << " " << esdata._esi_allele2[i] << " " <<
+  esdata._esi_freq[i] << std::endl ;
+      //epi
+      //std::cout << esdata._epi_chr[i] << " " << esdata._epi_prbID[i] << " " << esdata._epi_gd[i] << " " <<
+  esdata._epi_bp[i]<< std::endl;
+  }
+
+
+  //return;
+
+  */
+
+  /**/
+  // std::vector<SMRRLT> smrrlts;
+  // ssmr_heidi_func(smrrlts,  outFileName, &bdata,&gdata,&esdata,  cis_itvl,  heidioffFlag, refSNP,p_hetero,ld_top,
+  // m_hetero , p_smr, threshpsmrest, ld_min,opt_hetero,expanWind,sampleoverlap,pmecs, minCor,ld_top_multi);
+  /**/
+
+  std::vector<std::string> set_name;
+  std::vector<std::vector<std::string>> snpset;
+  std::vector<int> gene_chr, gene_bp1, gene_bp2;
+  if (setlstName != nullptr) sbat_read_snpset(&bdata, setlstName, set_name, gene_chr, gene_bp1, gene_bp2, snpset);
+  else if (geneAnnoFileName != nullptr) read_geneAnno(geneAnnoFileName, set_name, gene_chr, gene_bp1, gene_bp2);
+
+  unsigned int probNum = esdata._probNum;
+
+  std::cout << std::endl << "Performing multi-SNP based SMR analysis..... " << std::endl;
+  float progr0 = 0.0, progr1;
+  progress_print(progr0);
+
+  cis_itvl = cis_itvl * 1000;
+  if (expanWind != -9) {
+    expanWind = expanWind * 1000;
+    if (expanWind > cis_itvl) {
+      cis_itvl = expanWind;
+      printf("Cis-region window size is extended to %dKb.\n", cis_itvl);
+    }
+  }
+
+  std::string setlstfile = std::string(outFileName) + ".snps4msmr.list";
+  FILE* setlst = nullptr;
+  setlst = fopen(setlstfile.c_str(), "w");
+  if (!(setlst)) {
+    printf("Open error %s\n", setlstfile.c_str());
+    exit(1);
+  }
+
+  std::string genelstfile = std::string(outFileName) + ".prbregion4msmr.list";
+  FILE* glst = nullptr;
+  glst = fopen(genelstfile.c_str(), "w");
+  if (!(glst)) {
+    printf("Open error %s\n", genelstfile.c_str());
+    exit(1);
+  }
+
+  std::string smrfile = std::string(outFileName) + ".msmr";
+  FILE* smr = nullptr;
+  smr = fopen(smrfile.c_str(), "w");
+  if (!(smr)) {
+    printf("Open error %s\n", smrfile.c_str());
+    exit(1);
+  }
+
+  // std::string
+  // outstr="probeID\tProbeChr\tGene\tProbe_bp\ttopSNP\ttopSNP_chr\ttopSNP_bp\tA1\tA2\tFreq\tb_GWAS\tse_GWAS\tp_GWAS\tp_GWAS_multi\tb_eQTL\tse_eQTL\tp_eQTL\tp_eQTL_multi\tb_SMR\tse_SMR\tp_SMR\tnsnp_msmr\tp_SMR_multi\tp_HET\tnsnp_heidi\n";
+
+  std::string outstr =
+      "probeID\tProbeChr\tGene\tProbe_bp\ttopSNP\ttopSNP_chr\ttopSNP_bp\tA1\tA2\tFreq\tb_GWAS\tse_GWAS\tp_GWAS\tb_"
+      "eQTL\tse_eQTL\tp_eQTL\tb_SMR\tse_SMR\tp_SMR\tp_SMR_multi\tp_HEIDI\tnsnp_HEIDI\n";
+  if (fputs_checked(outstr.c_str(), smr)) {
+    printf("ERROR: in writing file %s .\n", smrfile.c_str());
+    exit(EXIT_FAILURE);
+  }
+  long write_count = 0;
+  std::unordered_map<std::string, int>::iterator iter;
+  SMRWK smrwk;
+
+  long int calSMRStart = time(nullptr);
+
+  if (set_name.size() > 0) {
+    // gene list based or set list based
+    for (int ii = 0; ii < set_name.size(); ii++) {
+      progr1 = 1.0 * ii / set_name.size();
+      if (progr1 - progr0 - 0.05 > 1e-6 || ii + 1 == set_name.size()) {
+        if (ii + 1 == probNum) progr1 = 1.0;
+        progress_print(progr1);
+        progr0 = progr1;
+      }
+
+      int probebp = -9;
+      int probechr = gene_chr[ii];
+      std::string probename = set_name[ii];
+      std::string probegene = "";
+
+      printf("\nInitiating the workspace of probe %s for multi-SNP SMR analysis....\n", set_name[ii].c_str());
+      init_smr_wk(&smrwk);
+      iter = esdata._probe_name_map.find(set_name[ii]);
+      if (iter == esdata._probe_name_map.end()) {
+        printf("%s is not found in BESD file.\n", set_name[ii].c_str());
+        continue;
+      } else {
+        smrwk.cur_prbidx = iter->second;
+        if (gene_chr[ii] != esdata._epi_chr[iter->second]) {
+          printf("Error: Inconsistency of probe chromosome of probe %s in the BESD file and the set file.\n",
+                 set_name[ii].c_str());
+          printf("Currently this software only supports multi-SNP SMR analysis for the cis-region.\n");
+          exit(EXIT_FAILURE);
+        } else {
+          smrwk.cur_chr = gene_chr[ii];
+          probebp = esdata._epi_bp[iter->second];
+          probegene = esdata._epi_gene[iter->second];
+        }
+      }
+
+      int lowerbp = gene_bp1[ii];
+      int upperbp = gene_bp2[ii];
+      long maxid;
+      if (bFileName) {
+        maxid = fill_smr_wk(&bdata, &gdata, &esdata, &smrwk, refSNP, lowerbp, upperbp, heidioffFlag);
+      } else {
+        maxid = fill_smr_wk(&ldinfo, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+      }
+
+      if (refSNP != nullptr && maxid == -9) continue;  // heidi SNP is not in selected SNPs
+      if (smrwk.bxz.size() == 0) continue;
+
+      std::vector<std::uint32_t> slctId;
+      std::vector<int> slct_bpsnp, slct_snpchr;
+      std::vector<double> slct_bxz, slct_sexz, slct_byz, slct_seyz, slct_zsxz, slct_zxz, slct_pyz,
+          slct_freq;  // slct_zsxz,slct_zxz would be removed one of them
+      std::vector<std::string> slct_snpName, slct_a1, slct_a2;
+      long slct_maxid;
+      if (snpset.size() == 0) {
+        // gene list
+        slctId.swap(smrwk.curId);
+        slct_bxz.swap(smrwk.bxz);
+        slct_sexz.swap(smrwk.sexz);
+        slct_byz.swap(smrwk.byz);
+        slct_seyz.swap(smrwk.seyz);
+        slct_snpName.swap(smrwk.rs);
+        slct_bpsnp.swap(smrwk.bpsnp);
+        slct_snpchr.swap(smrwk.snpchrom);
+        slct_a1.swap(smrwk.allele1);
+        slct_a2.swap(smrwk.allele2);
+        slct_freq.swap(smrwk.freq);
+        slct_zxz.swap(smrwk.zxz);
+        slct_pyz.swap(smrwk.pyz);
+
+      } else {
+        // set list
+        std::vector<int> matchidx;
+        match_only(snpset[ii], smrwk.rs, matchidx);
+        if (refSNP != nullptr && std::find(matchidx.begin(), matchidx.end(), maxid) == matchidx.end()) continue;
+
+        for (int j = 0; j < matchidx.size(); j++) {
+          slctId.push_back(smrwk.curId[matchidx[j]]);
+          slct_bxz.push_back(smrwk.bxz[matchidx[j]]);
+          slct_sexz.push_back(smrwk.sexz[matchidx[j]]);
+          slct_byz.push_back(smrwk.byz[matchidx[j]]);
+          slct_seyz.push_back(smrwk.seyz[matchidx[j]]);
+          slct_snpName.push_back(smrwk.rs[matchidx[j]]);
+          slct_pyz.push_back(smrwk.pyz[matchidx[j]]);
+          slct_zxz.push_back(smrwk.zxz[matchidx[j]]);
+          slct_bpsnp.push_back(smrwk.bpsnp[matchidx[j]]);
+          slct_snpchr.push_back(smrwk.snpchrom[matchidx[j]]);
+          slct_a1.push_back(smrwk.allele1[matchidx[j]]);
+          slct_a2.push_back(smrwk.allele2[matchidx[j]]);
+          slct_freq.push_back(smrwk.freq[matchidx[j]]);
+        }
+      }
+
+      Map<VectorXd> ei_bxz(&slct_bxz[0], slct_bxz.size());
+      Map<VectorXd> ei_sexz(&slct_sexz[0], slct_sexz.size());
+      VectorXd zsxz;
+      zsxz = ei_bxz.array() / ei_sexz.array();
+      if (refSNP == nullptr) maxid = max_abs_id(zsxz);
+      std::string topsnpname = slct_snpName[maxid];
+      slct_maxid = maxid;
+      for (int j = 0; j < slct_bxz.size(); j++) slct_zsxz.push_back(zsxz(j));
+
+      int out_raw_id = slctId[slct_maxid];
+      double bxz_max = slct_bxz[slct_maxid];
+      double sexz_max = slct_sexz[slct_maxid];
+      double byz_max = slct_byz[slct_maxid];
+      double seyz_max = slct_seyz[slct_maxid];
+      double bxy_max = byz_max / bxz_max;
+      double sexy_max = sqrt((seyz_max * seyz_max * bxz_max * bxz_max + sexz_max * sexz_max * byz_max * byz_max) /
+                             (bxz_max * bxz_max * bxz_max * bxz_max));
+      double chisqxy = bxy_max * bxy_max / (sexy_max * sexy_max);
+      double zsxz_max = bxz_max / sexz_max;
+      double zsyz_max = byz_max / seyz_max;
+      double pxz_max = pchisq(zsxz_max * zsxz_max, 1);
+      double pyz_max = pchisq(zsyz_max * zsyz_max, 1);
+      double pxy_max = pchisq(chisqxy, 1);
+
+      double set_pval_smr = -9;
+      double set_pval_gwas = -9;
+      double set_pval_eqtl = -9;
+      std::vector<std::string> snp4msmr;
+      int snp_count = smr_setbased_test(&bdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr, ld_top_multi,
+                                        set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+      if (snp_count == -9) continue;
+
+      // output snp set list of MSMR test
+      std::string setstr = probename + '\n';
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (int j = 0; j < snp4msmr.size(); j++) {
+        setstr = snp4msmr[j] + '\n';
+        if (fputs_checked(setstr.c_str(), setlst)) {
+          printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+          exit(EXIT_FAILURE);
+        }
+      }
+      setstr = "end\n";
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // end of output
+
+      // step6: HEIDI test
+
+      long nsnp = -9;
+      double pdev = -9;
+      // if(!heidioffFlag)  pdev= heidi_test(&bdata,slct_zsxz,slctId, slct_maxid, ld_top,  threshold,  m_hetero,
+      // slct_byz, slct_seyz,slct_bxz,slct_sexz, nsnp );
+      smrwk.curId.swap(slctId);
+      smrwk.bxz.swap(slct_bxz);
+      smrwk.sexz.swap(slct_sexz);
+      smrwk.byz.swap(slct_byz);
+      smrwk.seyz.swap(slct_seyz);
+      smrwk.rs.swap(slct_snpName);
+      smrwk.allele1.swap(slct_a1);
+      smrwk.allele2.swap(slct_a2);
+      smrwk.pyz.swap(slct_pyz);
+      smrwk.zxz.swap(slct_zxz);
+      smrwk.bpsnp.swap(slct_bpsnp);
+      smrwk.snpchrom.swap(slct_snpchr);
+      smrwk.freq.swap(slct_freq);
+
+      if (!heidioffFlag && pxy_max < heidiskipthresh) {
+        printf("Conducting HEIDI test...\n");
+        pdev =
+            heidi_test_new(&bdata, &smrwk, ld_top, threshold, m_hetero, nsnp, ld_min, opt_hetero, sampleoverlap, theta);
+      } else {
+        printf("skip HEIDI test for probe %s\n", probename.c_str());
+      }
+      outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname + '\t' +
+               atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+               esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+               atos(bdata._mu[bdata._include[out_raw_id]] / 2) + '\t';
+      // outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t' + dtos(set_pval_gwas) + '\t';
+      // outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t' + dtos(set_pval_eqtl) + '\t';
+      // outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + atos(snp_count) + '\t' +
+      // dtos(set_pval_smr) + '\t' + (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp+1) : "NA") + '\n';
+      outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t';
+      outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t';
+      outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + dtos(set_pval_smr) + '\t' +
+                (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp + 1) : "NA") + '\n';
+      if (fputs_checked(outstr.c_str(), smr)) {
+        printf("ERROR: in writing file %s .\n", smrfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      write_count++;
+    }
+  } else {
+    std::cout << "before probeNum, esdata.esi_include.size(): " << esdata._esi_include.size() << std::endl;
+    // top-SNP (/ ref-SNP) based
+    for (int i = 0; i < probNum; i++) {
+      // long int ciseQTLStart = time(nullptr);
+
+      progr1 = 1.0 * i / probNum;
+      if (progr1 - progr0 - 0.05 > 1e-6 || i + 1 == probNum) {
+        if (i + 1 == probNum) progr1 = 1.0;
+        progress_print(progr1);
+        progr0 = progr1;
+      }
+
+      int probebp = esdata._epi_bp[i];
+      int probechr = esdata._epi_chr[i];
+
+      std::string probename = esdata._epi_prbID[i];
+      std::string probegene = esdata._epi_gene[i];
+
+      // if(probename == "ENSG00000211934.3") {
+      //     std::cout << "current probe name is ENSG00000211934.3" << std::endl;
+      // }
+
+      /*if (probechr != curchr) {
+          //printf("WARNING: skip probe %s , expect chr %d,  but the chr of probe is %d.\n", probename.c_str(), curchr,
+      probechr); continue;
+      }*/
+
+      init_smr_wk(&smrwk);
+      smrwk.cur_prbidx = i;
+      // step1: get cis-eQTLs
+      // printf("\nInitiating the workspace of probe %s for multi-SNP SMR analysis....\n",probename.c_str());
+      // long maxid =fill_smr_wk(&bdata, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+
+      long maxid;
+      if (bFileName) {
+        maxid = fill_smr_wk(&bdata, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+      } else {
+        // std::cout << "before fill_smr_wk, ldinfo status:" << std::endl;
+        // std::cout << "ldinfo->_esi_include.size(): " << ldinfo._esi_include.size() << std::endl;
+        // std::cout << "ldinfo->_esi_rs.size(): " << ldinfo._esi_rs.size() << std::endl;
+        // std::cout << "ldinfo->_esi_freq.size(): " << ldinfo._esi_freq.size() << std::endl;
+        // std::cout << "ldinfo->_esi_rs[0]: " << ldinfo._esi_rs[0] << std::endl;
+        // std::cout << "ldinfo->_esi_freq[0]: " << ldinfo._esi_freq[0] << std::endl;
+        maxid = fill_smr_wk(&ldinfo, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+      }
+
+      // long int ciseQTLEnd = time(nullptr);
+      // long int ciseQTLUsed = ciseQTLEnd - ciseQTLStart;
+
+      // std::cout << "probename: " << probename << "  cis-eQTL computation time:" << ciseQTLUsed << std::endl;
+
+      // 打印curId
+      // std::cout << "curId: " << smrwk.curId.size() << std::endl;
+
+      if (refSNP != nullptr && maxid == -9) {
+        printf("WARNING: can't find target SNP %s for probe %s.\n", refSNP, probename.c_str());
+        continue;
+      }  // ref heidi SNP is not in selected SNPs
+      if (smrwk.bxz.size() == 0) {
+        // printf("WARNING: no SNP fetched for probe %s.\n", probename.c_str());
+        continue;
+      }
+      // printf("%ld SNPs are included from the cis-region of the probe %s.\n",smrwk.bxz.size(),probename.c_str());
+      // now if you sepcify reference SNP, maxid point to this SNP, otherwise maxid is -9
+
+      // long int topSNPStart = time(nullptr);
+
+      // step2: get top-SNP
+      // printf("Checking the top-SNP in the region....\n");
+      Map<VectorXd> ei_bxz(&smrwk.bxz[0], smrwk.bxz.size());
+      Map<VectorXd> ei_sexz(&smrwk.sexz[0], smrwk.sexz.size());
+      VectorXd zsxz;
+      zsxz = ei_bxz.array() / ei_sexz.array();
+      if (refSNP == nullptr)
+        maxid = max_abs_id(zsxz);  // now maxid point to the sig eQTL SNP or ref SNP in the new datastruct(not the raw).
+      double pxz_val = pchisq(zsxz[maxid] * zsxz[maxid], 1);
+      // double computing, consistency should be checked
+      for (int tid = 0; tid < zsxz.size(); tid++) {
+        if (fabs(zsxz(tid) - smrwk.zxz[tid]) > 1e-3) {
+          printf("ERROR: zxz not consistent %f vs %f. please report this.\n", zsxz(tid), smrwk.zxz[tid]);
+          exit(EXIT_FAILURE);
+        }
+      }
+      std::string topsnpname = smrwk.rs[maxid];
+      // printf("The top SNP of probe %s is %s with p-value %e.\n", probename.c_str(), topsnpname.c_str(),pxz_val);
+      if (refSNP == nullptr && pxz_val > p_smr) {
+        // printf("WARNING: no SNP passed the p-value threshold %e for Multiple-SNP SMR analysis for probe %s.\n",
+        // p_smr, probename.c_str());
+        continue;
+      } else {
+        // printf("Conducting multi-SNP SMR and HEIDI test for probe %s...\n", probename.c_str());
+      }
+      // std::cout<<maxid<<":"<<topsnpname<<":"<<esdata._esi_rs[smrwk.curId[maxid]]<<":"<<bdata._snp_name[bdata._include[smrwk.curId[maxid]]]<<":"<<gdata.snpName[smrwk.curId[maxid]]<<std::endl;
+
+      // long int topSNPEnd = time(nullptr);
+      // long int topSNPUsed = topSNPEnd - topSNPStart;
+
+      // std::cout << "probename: " << probename << "  top snp computation time:" << topSNPUsed << std::endl;
+
+      // std::cout << "expandWind value: " << expanWind << std::endl;
+      // std::cout << "maxid: " << maxid << std::endl;
+
+      // step3: extract SNPs around the --set-wind around sig (or ref) SNP
+      // if(expanWind!=-9) printf("Extracting SNPs in a specified window around top-SNP/ref-SNP....\n");
+      // else printf("Extracting SNPs in the cis-region....\n");
+      std::vector<std::uint32_t> slctId;
+      std::vector<int> slct_bpsnp, slct_snpchr;
+      std::vector<double> slct_bxz, slct_sexz, slct_byz, slct_seyz, slct_zsxz, slct_zxz, slct_pyz,
+          slct_freq;  // slct_zsxz,slct_zxz would be removed one of them
+      std::vector<std::string> slct_snpName, slct_a1, slct_a2;
+      long slct_maxid = -9;
+      if (expanWind != -9) {
+        for (int j = 0; j < zsxz.size(); j++) {
+          int maxid_bp = smrwk.bpsnp[maxid];
+          int tmplower = maxid_bp - expanWind > 0 ? maxid_bp - expanWind : 0;
+          int tmpupper = maxid_bp + expanWind;
+          if (smrwk.bpsnp[j] >= tmplower && smrwk.bpsnp[j] <= tmpupper) {
+            slctId.push_back(smrwk.curId[j]);  // for get X
+            slct_bxz.push_back(smrwk.bxz[j]);
+            slct_sexz.push_back(smrwk.sexz[j]);
+            slct_byz.push_back(smrwk.byz[j]);
+            slct_seyz.push_back(smrwk.seyz[j]);
+            slct_zsxz.push_back(zsxz(j));
+            slct_snpName.push_back(smrwk.rs[j]);
+            if (j == maxid) slct_maxid = slctId.size() - 1;
+            slct_zxz.push_back(smrwk.zxz[j]);
+            slct_pyz.push_back(smrwk.pyz[j]);
+            slct_bpsnp.push_back(smrwk.bpsnp[j]);
+            slct_snpchr.push_back(smrwk.snpchrom[j]);
+            slct_a1.push_back(smrwk.allele1[j]);
+            slct_a2.push_back(smrwk.allele2[j]);
+            slct_freq.push_back(smrwk.freq[j]);
+          }
+        }
+      } else {
+        slctId.swap(smrwk.curId);
+        slct_bxz.swap(smrwk.bxz);
+        slct_sexz.swap(smrwk.sexz);
+        slct_byz.swap(smrwk.byz);
+        slct_seyz.swap(smrwk.seyz);
+        slct_snpName.swap(smrwk.rs);
+        slct_maxid = maxid;
+        for (int j = 0; j < slct_bxz.size(); j++) slct_zsxz.push_back(zsxz(j));
+        slct_zxz.swap(smrwk.zxz);
+        slct_pyz.swap(smrwk.pyz);
+        slct_bpsnp.swap(smrwk.bpsnp);
+        slct_snpchr.swap(smrwk.snpchrom);
+        slct_a1.swap(smrwk.allele1);
+        slct_a2.swap(smrwk.allele2);
+        slct_freq.swap(smrwk.freq);
+      }
+
+      int out_raw_id = slctId[slct_maxid];
+      double bxz_max = slct_bxz[slct_maxid];
+      double sexz_max = slct_sexz[slct_maxid];
+      double byz_max = slct_byz[slct_maxid];
+      double seyz_max = slct_seyz[slct_maxid];
+      double bxy_max = byz_max / bxz_max;
+      double sexy_max = sqrt((seyz_max * seyz_max * bxz_max * bxz_max + sexz_max * sexz_max * byz_max * byz_max) /
+                             (bxz_max * bxz_max * bxz_max * bxz_max));
+      double chisqxy = bxy_max * bxy_max / (sexy_max * sexy_max);
+      double zsxz_max = bxz_max / sexz_max;
+      double zsyz_max = byz_max / seyz_max;
+      double pxz_max = pchisq(zsxz_max * zsxz_max, 1);
+      double pyz_max = pchisq(zsyz_max * zsyz_max, 1);
+      double pxy_max = pchisq(chisqxy, 1);
+      // std::cout<<slct_maxid<<":"<<slct_snpName[slct_maxid]<<std::endl;
+      // printf("%ld SNPs are included into SMR and HEIDI test.\n",slctId.size());
+
+      double set_pval_smr = -9;
+      double set_pval_gwas = -9;
+      double set_pval_eqtl = -9;
+      std::vector<std::string> snp4msmr;
+
+      int snp_count;
+
+      // long int smrMultiStart = time(nullptr);
+
+      if (bFileName) {
+        snp_count = smr_setbased_test(&bdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr, ld_top_multi,
+                                      set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+      } else {
+        snp_count = smr_setbased_test(&ldinfo, bld, &esdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr,
+                                      ld_top_multi, set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+      }
+
+      // long int smrMultiEnd = time(nullptr);
+      // long int smrMultiUsed = smrMultiEnd - smrMultiStart;
+
+      // std::cout << "probename: " << probename << "  smr multi computation time:" << smrMultiUsed << std::endl;
+
+      if (snp_count == -9) continue;
+      // output snp set list
+      std::string setstr = probename + '\n';
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (int j = 0; j < snp4msmr.size(); j++) {
+        setstr = snp4msmr[j] + '\n';
+        if (fputs_checked(setstr.c_str(), setlst)) {
+          printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+          exit(EXIT_FAILURE);
+        }
+      }
+      setstr = "end\n";
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // end of output
+
+      // output gene list
+      int Lbp = *std::min_element(slct_bpsnp.begin(), slct_bpsnp.end());
+      int Rbp = *std::max_element(slct_bpsnp.begin(), slct_bpsnp.end());
+      std::string gstr = atos(probechr) + "\t" + atos(Lbp) + "\t" + atos(Rbp) + "\t" + probename + "\n";
+      if (fputs_checked(gstr.c_str(), glst)) {
+        printf("ERROR: in writing file %s .\n", genelstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // end of output
+
+      // long int heidiStart = time(nullptr);
+
+      // step6: HEIDI test
+      long nsnp = -9;
+      double pdev = -9;
+      smrwk.curId.swap(slctId);
+      smrwk.bxz.swap(slct_bxz);
+      smrwk.sexz.swap(slct_sexz);
+      smrwk.byz.swap(slct_byz);
+      smrwk.seyz.swap(slct_seyz);
+      smrwk.rs.swap(slct_snpName);
+      smrwk.zxz.swap(slct_zsxz);
+      smrwk.allele1.swap(slct_a1);
+      smrwk.allele2.swap(slct_a2);
+      smrwk.pyz.swap(slct_pyz);
+      smrwk.bpsnp.swap(slct_bpsnp);
+      smrwk.snpchrom.swap(slct_snpchr);
+      smrwk.freq.swap(slct_freq);
+
+      // std::cout << "pxy_max: " << pxy_max << std::endl;
+      // std::cout << "heidiskipthresh:" << heidiskipthresh << std::endl;
+
+      if (!heidioffFlag && pxy_max < heidiskipthresh) {
+        // printf("Conducting HEIDI test...\n");
+        if (bFileName) {
+          pdev = heidi_test_new(&bdata, &smrwk, ld_top, threshold, m_hetero, nsnp, ld_min, opt_hetero, sampleoverlap,
+                                theta);
+        } else {
+          // pdev=heidi_test_ref_new(&ldinfo,bld,&smrwk, ld_top,  threshold,  m_hetero, nsnp,(int)maxid,
+          // ld_min,opt_hetero,sampleoverlap, theta);
+          pdev = heidi_test_new(&ldinfo, bld, &smrwk, ld_top, threshold, m_hetero, nsnp, ld_min, opt_hetero,
+                                sampleoverlap, theta);
+        }
+
+        // printf("HEIDI test complete.\n");
+      } else {
+        printf("skip HEIDI test for probe %s\n", probename.c_str());
+      }
+
+      // long int heidiEnd = time(nullptr);
+      // long int heidiUsed = heidiEnd - heidiStart;
+
+      // std::cout << "probename: " << probename << "  heidi computation time:" << heidiUsed << std::endl;
+
+      if (bFileName) {
+        outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname +
+                 '\t' + atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+                 esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+                 atos(bdata._mu[bdata._include[out_raw_id]] / 2) + '\t';
+      } else {
+        // outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname +
+        // '\t' + atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+        // esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+        // atos(bdata._mu[bdata._include[out_raw_id]] / 2) + '\t';
+        outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname +
+                 '\t' + atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+                 esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+                 atos(smrwk.freq[slct_maxid]) + '\t';
+      }
+
+      // outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t' + dtos(set_pval_gwas) + '\t';
+      // outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t' + dtos(set_pval_eqtl) + '\t';
+      // outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + atos(snp_count) + '\t' +
+      // dtos(set_pval_smr) + '\t' + (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp+1) : "NA") + '\n';
+      outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t';
+      outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t';
+      outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + dtos(set_pval_smr) + '\t' +
+                (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp + 1) : "NA") + '\n';
+      if (fputs_checked(outstr.c_str(), smr)) {
+        printf("ERROR: in writing file %s .\n", smrfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      write_count++;
+    }
+  }
+
+  long int calSMREnd = time(nullptr);
+  long int calSMRUsed = calSMREnd - calSMRStart;
+
+  std::cout << "cal smr computation time:" << calSMRUsed << std::endl;
+
+  std::cout << "\nMultiple-SNP SMR and HEIDI analyses completed.\nSMR and heterogeneity analysis results of "
+            << write_count << " sets have been saved in the file [" + smrfile + "]." << std::endl;
+  std::cout << "SNP sets included in multi-SNP SMR have been saved in the file [" + setlstfile + "]." << std::endl;
+  fclose(smr);
+  fclose(setlst);
+  fclose(glst);
+  free_gwas_data(&gdata);
+}
+void getMetaEsi(std::vector<eqtlInfo>& eqtls, std::vector<std::string>& besds) {
+  std::vector<std::string> alfairs;
+  // std::map<std::string, int>::iterator iter;
+  std::unordered_map<std::string, int>::iterator iter;
+  long f2r = besds.size();
+  std::map<std::string, int> allel_map;
+  for (int i = 0; i < f2r; i++) {
+    eqtlInfo etmp;
+    std::string eifile = besds[i] + ".esi";
+    read_esifile(&etmp, eifile);
+    eifile = besds[i] + ".epi";
+    read_epifile(&etmp, eifile);
+    eqtls.push_back(etmp);
+  }
+  printf("\nPerforming Allele checking. This step could be a little long....\n");
+  printf("We set the first BESD as the baseline to conduct allele check.\n");
+  std::vector<std::string> commrs;
+  std::vector<std::string> commprb;
+  std::vector<std::vector<int>> epi_include;
+  std::vector<std::vector<int>> esi_include;
+  std::vector<std::vector<bool>> reverse;
+  for (int i = 0; i < eqtls[0]._snpNum; i++) {
+    std::string rs = eqtls[0]._esi_rs[i];
+    allel_map.clear();
+    allel_map.insert(std::pair<std::string, int>(eqtls[0]._esi_allele1[i], 0));
+    allel_map.insert(std::pair<std::string, int>(eqtls[0]._esi_allele2[i], 1));
+    bool hitall = false;
+    std::vector<int> icldtmp;
+    std::vector<bool> revtmp;
+    icldtmp.push_back(i);
+    revtmp.push_back(false);
+    for (int j = 1; j < eqtls.size(); j++) {
+      iter = eqtls[j]._snp_name_map.find(rs);
+      if (iter != eqtls[j]._snp_name_map.end()) {
+        int id = iter->second;
+        allel_map.insert(std::pair<std::string, int>(eqtls[j]._esi_allele1[id], allel_map.size()));
+        allel_map.insert(std::pair<std::string, int>(eqtls[j]._esi_allele2[id], allel_map.size()));
+        if (allel_map.size() > 2) {
+          alfairs.push_back(rs);
+          hitall = false;
+          break;
+        } else {
+          hitall = true;
+          icldtmp.push_back(id);
+          if (eqtls[j]._esi_allele1[id] == eqtls[0]._esi_allele1[i] &&
+              eqtls[j]._esi_allele2[id] == eqtls[0]._esi_allele2[i])
+            revtmp.push_back(false);
+          else if (eqtls[j]._esi_allele1[id] == eqtls[0]._esi_allele2[i] &&
+                   eqtls[j]._esi_allele2[id] == eqtls[0]._esi_allele1[i])
+            revtmp.push_back(true);
+          else printf("Can't happen!\n");
+        }
+      } else {
+        hitall = false;
+        break;
+      }
+    }
+    if (hitall) {
+      commrs.push_back(rs);
+      esi_include.push_back(icldtmp);
+      reverse.push_back(revtmp);
+    }
+  }
+  printf("%ld common SNPs are included from %ld datasets.\n", commrs.size(), eqtls.size());
+
+  printf("\nPerforming common probe selection....\n");
+  std::unordered_map<std::string, int>::iterator iter2;
+
+  for (int i = 0; i < eqtls[0]._probNum; i++) {
+    std::string prb = eqtls[0]._epi_prbID[i];
+    bool hitall = false;
+    std::vector<int> icldtmp;
+    icldtmp.push_back(i);
+    for (int j = 1; j < eqtls.size(); j++) {
+      iter2 = eqtls[j]._probe_name_map.find(prb);
+      if (iter2 != eqtls[j]._probe_name_map.end()) {
+        int id = iter2->second;
+        hitall = true;
+        icldtmp.push_back(id);
+      } else {
+        hitall = false;
+        break;
+      }
+    }
+    if (hitall) {
+      commprb.push_back(prb);
+      epi_include.push_back(icldtmp);
+    }
+  }
+
+  printf("%ld common probes are included from %ld datasets.\n", commprb.size(), eqtls.size());
+  for (int i = 0; i < eqtls.size(); i++) {
+    eqtls[i]._esi_include.clear();
+    eqtls[i]._snp_name_map.clear();
+    for (int j = 0; j < esi_include.size(); j++) {
+      int idx = esi_include[j][i];
+      eqtls[i]._esi_include.push_back(idx);
+      eqtls[i]._snp_name_map.insert(std::pair<std::string, int>(eqtls[i]._esi_rs[idx], idx));
+      if (reverse[j][i]) {
+        eqtls[i]._esi_gd[idx] = 1;
+        // std::cout<<eqtls[i]._esi_rs[idx]<<":"<<commrs[j]<<std::endl;
+      }
+    }
+  }
+
+  for (int i = 0; i < eqtls.size(); i++) {
+    eqtls[i]._include.clear();
+    eqtls[i]._probe_name_map.clear();
+    for (int j = 0; j < epi_include.size(); j++) {
+      int idx = epi_include[j][i];
+      eqtls[i]._include.push_back(idx);
+      eqtls[i]._probe_name_map.insert(std::pair<std::string, int>(eqtls[i]._epi_prbID[idx], idx));
+    }
+  }
+}
+void extract_one_probe(eqtlInfo* esdata, int prbidx, std::vector<double>& bxz, std::vector<double>& sexz,
+                       std::vector<std::string>& rs, std::vector<int>& curId) {
+  // here prbidx should be the index of esdata->_epi_probeID not the index of esdata->_include
+  int i = prbidx;
+  if (esdata->_rowid.empty()) {
+    for (int j = 0; j < esdata->_esi_include.size(); j++)  // esdata->_esi_include.size() should equal esdata->_snp_num
+    {
+      if (fabs(esdata->_sexz[i][j] + 9) > 1e-6) {
+        bxz.push_back(esdata->_bxz[i][j]);
+        sexz.push_back(esdata->_sexz[i][j]);
+        curId.push_back(j);
+        rs.push_back(esdata->_esi_rs[j]);
+      }
+    }
+
+  } else {
+    std::uint64_t beta_start = esdata->_cols[i << 1];
+    std::uint64_t se_start = esdata->_cols[1 + (i << 1)];
+    std::uint64_t numsnps = se_start - beta_start;
+    for (int j = 0; j < numsnps; j++) {
+      int ge_rowid = esdata->_rowid[beta_start + j];
+      bxz.push_back(esdata->_val[beta_start + j]);
+      sexz.push_back(esdata->_val[se_start + j]);
+      curId.push_back(ge_rowid);  // save snp id of the raw
+      rs.push_back(esdata->_esi_rs[ge_rowid]);
+    }
+  }
+}
+void getCommonPerProbe(std::vector<eqtlInfo>& eqtls, int i, std::vector<std::vector<double>>& slct_beta,
+                       std::vector<std::vector<double>>& slct_se, std::vector<int>& slct_idx) {
+  std::vector<std::vector<double>> beta, se;
+  std::vector<std::vector<int>> ids;
+  std::vector<std::map<int, int>> idmaps;
+  std::map<int, int>::iterator iter;
+  for (int j = 0; j < eqtls.size(); j++) {
+    std::vector<double> bxz, sexz;
+    std::vector<std::string> rs;
+    std::vector<int> curId;
+    extract_one_probe(&eqtls[j], i, bxz, sexz, rs, curId);
+    std::string tmstr = "th";
+    if (!j) tmstr = "st";
+    else if (j == 1) tmstr = "nd";
+    else if (j == 2) tmstr = "rd";
+    else tmstr = "th";
+    printf("%ld SNPs are included from the %d%s BESD dataset.\n", rs.size(), j + 1, tmstr.c_str());
+    for (int k = 0; k < curId.size(); k++) {
+      if (eqtls[j]._esi_gd[curId[k]]) {
+        bxz[k] *= -1;
+        // printf("Beta of SNP %s has been changed to %f because of allele check. \n",rs[k].c_str(),bxz[k]);
+      }
+    }
+    std::map<int, int> tmpmap;
+    for (int k = 0; k < rs.size(); k++) tmpmap.insert(std::pair<int, int>(curId[k], k));
+    idmaps.push_back(tmpmap);
+    beta.push_back(bxz);
+    se.push_back(sexz);
+    ids.push_back(curId);
+  }
+  slct_beta.resize(eqtls.size());
+  slct_se.resize(eqtls.size());
+  for (int j = 0; j < ids[0].size(); j++) {
+    int snpid = ids[0][j];
+    bool hitall = false;
+    std::vector<double> tbeta;
+    std::vector<double> tse;
+    tbeta.push_back(beta[0][j]);
+    tse.push_back(se[0][j]);
+    for (int k = 1; k < idmaps.size(); k++) {
+      iter = idmaps[k].find(snpid);
+      if (iter != idmaps[k].end()) {
+        hitall = true;
+        tbeta.push_back(beta[k][iter->second]);
+        tse.push_back(se[k][iter->second]);
+      } else {
+        hitall = false;
+        break;
+      }
+    }
+    if (hitall) {
+      for (int k = 0; k < eqtls.size(); k++) {
+        slct_beta[k].push_back(tbeta[k]);
+        slct_se[k].push_back(tse[k]);
+      }
+      slct_idx.push_back(snpid);
+    }
+  }
+}
+void getV(MatrixXd& V, std::vector<std::vector<double>>& slct_beta, std::vector<std::vector<double>>& slct_se) {
+  std::vector<double> SD, MEAN;
+  std::vector<double> bi_bj;
+  for (int i = 0; i < slct_se.size(); i++) {
+    bi_bj.clear();
+    for (int j = 0; j < slct_se[i].size(); j++) bi_bj.push_back(slct_se[i][j] * slct_se[i][j]);
+    MEAN.push_back(mean(bi_bj));
+    SD.push_back(sqrt(var(slct_se[i])));
+  }
+  for (int i = 0; i < slct_beta.size(); i++) {
+    for (int j = i; j < slct_beta.size(); j++) {
+      bi_bj.clear();
+      for (int k = 0; k < slct_beta[i].size(); k++) bi_bj.push_back(slct_beta[i][k] - slct_beta[j][k]);
+      V(i, j) = V(j, i) =
+          (MEAN[i] + MEAN[j] + cov(bi_bj, slct_beta[j]) - cov(bi_bj, slct_beta[i])) / (2 * sqrt(MEAN[i] * MEAN[j]));
+    }
+  }
+}
+
+void inverse_V(MatrixXd& Vi, bool& determinant_zero) {
+  SelfAdjointEigenSolver<MatrixXd> eigensolver(Vi);
+  VectorXd eval = eigensolver.eigenvalues();
+  for (int i = 0; i < eval.size(); i++) {
+    if (fabs(eval(i)) < 1e-6) {
+      determinant_zero = true;
+      eval(i) = 0;
+    } else {
+      eval(i) = 1.0 / eval(i);
+    }
+  }
+  Vi = eigensolver.eigenvectors() * DiagonalMatrix<double, Dynamic, Dynamic>(eval) *
+       eigensolver.eigenvectors().transpose();
+}
+void write_epi(std::string outFileName, eqtlInfo* esdata) {
+  printf("\nGenerating the .epi file...\n");
+  std::string epifile = std::string(outFileName) + std::string(".epi");
+  std::ofstream epi(epifile.c_str());
+  if (!epi) throw("Error: can not open the EPI file " + epifile + " to save!");
+  for (int j = 0; j < esdata->_include.size(); j++) {
+    epi << ((esdata->_epi_chr[esdata->_include[j]] == -9) ? "NA" : atos(esdata->_epi_chr[esdata->_include[j]])) << '\t'
+        << esdata->_epi_prbID[esdata->_include[j]] << '\t' << esdata->_epi_gd[esdata->_include[j]] << '\t'
+        << ((esdata->_epi_bp[esdata->_include[j]] == -9) ? "NA" : atos(esdata->_epi_bp[esdata->_include[j]])) << '\t'
+        << esdata->_epi_gene[esdata->_include[j]] << '\t'
+        << ((esdata->_epi_orien[esdata->_include[j]] == 'N') ? "NA" : atos(esdata->_epi_orien[esdata->_include[j]]))
+        << '\n';
+  }
+  epi.close();
+  printf("%ld probes have been saved in the file %s.\n", esdata->_include.size(), epifile.c_str());
+}
+void write_esi(std::string outFileName, eqtlInfo* esdata) {
+  printf("\nGenerating the .esi file...\n");
+  std::string esifile = std::string(outFileName) + std::string(".esi");
+  std::ofstream esi(esifile.c_str());
+  if (!esi) throw("Error: can not open the ESI file to save!");
+  for (int j = 0; j < esdata->_esi_include.size(); j++) {
+    esi << ((esdata->_esi_chr[esdata->_esi_include[j]] == -9) ? "NA" : atos(esdata->_esi_chr[esdata->_esi_include[j]]))
+        << '\t' << esdata->_esi_rs[esdata->_esi_include[j]] << '\t' << esdata->_esi_gd[esdata->_esi_include[j]] << '\t'
+        << ((esdata->_esi_bp[esdata->_esi_include[j]] == -9) ? "NA" : atos(esdata->_esi_bp[esdata->_esi_include[j]]))
+        << '\t' << esdata->_esi_allele1[esdata->_esi_include[j]] << '\t'
+        << esdata->_esi_allele2[esdata->_esi_include[j]] << '\t'
+        << (esdata->_esi_freq[esdata->_esi_include[j]] + 9 > 1e-6 ? atos(esdata->_esi_freq[esdata->_esi_include[j]])
+                                                                  : "NA")
+        << '\n';
+  }
+  esi.close();
+  printf("%ld SNPs have been saved in the file %s.\n", esdata->_esi_include.size(), esifile.c_str());
+}
+void write_sbesd3(char* outFileName, std::vector<std::uint64_t>& cols, std::vector<std::uint32_t>& rowids,
+                  std::vector<float>& val) {
+  printf("\nGenerating the .besd file...\n");
+  std::string esdfile = std::string(outFileName) + std::string(".besd");
+  FILE* smr1;
+  smr1 = fopen(esdfile.c_str(), "wb");
+  if (!(smr1)) {
+    printf("ERROR: failed to open file %s.\n", esdfile.c_str());
+    exit(EXIT_FAILURE);
+  }
+  std::uint32_t filetype = SPARSE_FILE_TYPE_3F;
+  fwrite(&filetype, sizeof(std::uint32_t), 1, smr1);
+
+  std::uint64_t valNum = val.size();
+  fwrite(&valNum, sizeof(std::uint64_t), 1, smr1);
+  fwrite(&cols[0], sizeof(std::uint64_t), cols.size(), smr1);
+  fwrite(&rowids[0], sizeof(std::uint32_t), rowids.size(), smr1);
+  fwrite(&val[0], sizeof(float), val.size(), smr1);
+  fclose(smr1);
+  printf("eQTL summary statistics have been saved in binary file %s.\n", outFileName);
+}
+void meta_nooverlap_func(std::vector<std::vector<double>>& slct_beta, std::vector<std::vector<double>>& slct_se,
+                         std::vector<int>& slct_idx) {
+  for (int j = 0; j < slct_idx.size(); j++) {
+    double numerator = 0.0;
+    double deno = 0.0;
+    for (int k = 0; k < slct_beta.size(); k++) {
+      double tmp2 = slct_se[k][j] * slct_se[k][j];
+      deno += 1 / tmp2;
+      numerator += slct_beta[k][j] / tmp2;
+    }
+    slct_beta[0][j] = numerator / deno;
+    slct_se[0][j] = 1 / sqrt(deno);
+  }
+}
+void meta_overlap_func(std::vector<std::vector<double>>& slct_beta, std::vector<std::vector<double>>& slct_se,
+                       std::vector<int>& slct_idx, bool detailout, std::vector<int>& noninvertible,
+                       std::vector<int>& negativedeno) {
+  MatrixXd V(slct_beta.size(), slct_beta.size());
+  getV(V, slct_beta, slct_se);
+  if (detailout) {
+    FILE* tmpfile = fopen("est_cor.txt", "w");
+    if (!tmpfile) {
+      printf("error open file.\n");
+      exit(EXIT_FAILURE);
+    }
+    for (int t = 0; t < V.cols(); t++) {
+      std::string str = "";
+      for (int tt = 0; tt < V.rows(); tt++) {
+        str += atos(V(tt, t)) + '\t';
+      }
+      str += '\n';
+      fputs(str.c_str(), tmpfile);
+    }
+
+    fclose(tmpfile);
+  }
+
+  for (int j = 0; j < slct_idx.size(); j++) {
+    VectorXd sev(slct_se.size());
+    for (int k = 0; k < slct_se.size(); k++) sev(k) = slct_se[k][j];
+    MatrixXd W = sev * sev.transpose();
+    W = W.array() * V.array();
+    bool determinant_zero = false;
+    inverse_V(W, determinant_zero);
+    if (determinant_zero) noninvertible.push_back(slct_idx[j]);
+    double deno = W.sum();
+    if (deno <= 0) {
+      negativedeno.push_back(slct_idx[j]);
+      slct_beta[0][j] = 0;
+      slct_se[0][j] = -9;
+    } else {
+      VectorXd colsum = W.colwise().sum();
+      double numerator = 0.0;
+      for (int k = 0; k < slct_beta.size(); k++) numerator += colsum(k) * slct_beta[k][j];
+      slct_beta[0][j] = numerator / deno;
+      slct_se[0][j] = 1 / sqrt(deno);
+    }
+  }
+}
+void combine_epi(std::vector<smr_probeinfo>& probeinfo, std::vector<std::string>& besds,
+                 std::vector<std::uint64_t>& nprb, char* problstName, char* problst2exclde, char* genelistName, int chr,
+                 int prbchr, const char* prbname, char* fromprbname, char* toprbname, int prbWind, int fromprbkb,
+                 int toprbkb, bool prbwindFlag, char* genename) {
+  long counter = 0;
+  std::map<std::string, int> prb_map;
+  std::map<std::string, int> prbbp_map;
+  std::map<std::string, int>::iterator iter;
+  nprb.clear();
+  char inputname[FNAMESIZE];
+  for (int i = 0; i < besds.size(); i++) {
+    eqtlInfo etmp;
+    memcpy(inputname, besds[i].c_str(), besds[i].length() + 1);
+    char* suffix = inputname + besds[i].length();
+    memcpy(suffix, ".epi", 5);
+    read_epifile(&etmp, inputname);
+    epi_man(&etmp, problstName, genelistName, chr, prbchr, prbname, fromprbname, toprbname, prbWind, fromprbkb, toprbkb,
+            prbwindFlag, genename);
+    if (problst2exclde != nullptr) exclude_prob(&etmp, problst2exclde);
+    nprb.push_back(etmp._probNum);
+    for (int jj = 0; jj < etmp._include.size(); jj++) {
+      int j = etmp._include[jj];
+      std::string crsbpstr = etmp._epi_prbID[j] + ":" + atos(etmp._epi_bp[j]);
+      prb_map.insert(std::pair<std::string, int>(etmp._epi_prbID[j].c_str(), counter));
+      prbbp_map.insert(std::pair<std::string, int>(crsbpstr.c_str(), counter));
+      if (prb_map.size() != prbbp_map.size()) {
+        printf("ERROR: inconsistent physical position of probe %s  in different .epi files.\n",
+               etmp._epi_prbID[j].c_str());
+        exit(EXIT_FAILURE);
+      }
+
+      if (counter < prb_map.size()) {
+        smr_probeinfo probinfotmp;
+        counter = prb_map.size();
+        probinfotmp.probechr = etmp._epi_chr[j];
+        strcpy2(&probinfotmp.probeId, etmp._epi_prbID[j]);
+        probinfotmp.bp = etmp._epi_bp[j];
+        probinfotmp.gd = etmp._epi_gd[j];
+        strcpy2(&probinfotmp.genename, etmp._epi_gene[j]);
+        probinfotmp.orien = etmp._epi_orien[j];
+        probinfotmp.bfilepath = nullptr;
+        probinfotmp.esdpath = nullptr;
+        probinfotmp.ptr = new int[besds.size()];
+        for (int k = 0; k < besds.size(); k++) {
+          if (i == k) {
+            probinfotmp.ptr[k] = j;
+          } else {
+            probinfotmp.ptr[k] = -9;
+          }
+        }
+        probeinfo.push_back(probinfotmp);
+
+      } else {
+        iter = prb_map.find(etmp._epi_prbID[j]);
+        if (iter != prb_map.end()) {
+          probeinfo[iter->second].ptr[i] = j;  // probeinfo with prb_map
+        } else {
+          printf("ERROR: This would never happen. please help to report this bug.\n");
+          exit(EXIT_FAILURE);
+        }
+      }
+    }
+  }
+  printf("A total %ld probes to be included from %ld epi files.\n", probeinfo.size(), besds.size());
+}
+void combine_esi(std::vector<smr_snpinfo>& snpinfo, std::vector<std::string>& besds, std::vector<std::uint64_t>& nsnp,
+                 char* snplstName, char* snplst2exclde, int chr, int snpchr, char* snprs, char* fromsnprs,
+                 char* tosnprs, int snpWind, int fromsnpkb, int tosnpkb, bool smpwindFlag) {
+  long ex_counter = 0;
+  snpinfo.clear();
+  std::vector<std::string> ex_snp;
+  std::map<std::string, int> in_map;
+  std::map<std::string, int> ex_map;
+  std::map<std::string, int>::iterator iter;
+  nsnp.clear();
+  char inputname[FNAMESIZE];
+  printf("\nPerforming allele checking....\n");
+  for (int i = 0; i < besds.size(); i++) {
+    eqtlInfo etmp;
+    memcpy(inputname, besds[i].c_str(), besds[i].length() + 1);
+    char* suffix = inputname + besds[i].length();
+    memcpy(suffix, ".esi", 5);
+    read_esifile(&etmp, inputname);
+    esi_man(&etmp, snplstName, chr, snpchr, snprs, fromsnprs, tosnprs, snpWind, fromsnpkb, tosnpkb, smpwindFlag, false,
+            0, nullptr);
+    if (snplst2exclde != nullptr) exclude_eqtl_snp(&etmp, snplst2exclde);
+
+    nsnp.push_back(etmp._snpNum);
+    for (int jj = 0; jj < etmp._esi_include.size(); jj++) {
+      int j = etmp._esi_include[jj];
+      if (ex_map.size() > 0) {
+        iter = ex_map.find(etmp._esi_rs[j]);
+        if (iter != ex_map.end()) continue;
+      }
+
+      iter = in_map.find(etmp._esi_rs[j]);
+      if (iter == in_map.end()) {
+        in_map.insert(
+            std::pair<std::string, int>(etmp._esi_rs[j].c_str(), snpinfo.size()));  // the second is snpinfo id
+
+        smr_snpinfo snpinfotmp;
+        snpinfotmp.snpchr = etmp._esi_chr[j];
+        strcpy2(&snpinfotmp.snprs, etmp._esi_rs[j]);
+        snpinfotmp.bp = etmp._esi_bp[j];
+        snpinfotmp.gd = etmp._esi_gd[j];
+        strcpy2(&snpinfotmp.a1, etmp._esi_allele1[j]);
+        strcpy2(&snpinfotmp.a2, etmp._esi_allele2[j]);
+        snpinfotmp.freq = etmp._esi_freq[j];
+
+        snpinfotmp.rstr = new int[besds.size()];
+        snpinfotmp.revs = new bool[besds.size()];
+        for (int k = 0; k < besds.size(); k++) {
+          if (i == k) {
+            snpinfotmp.rstr[k] = j;
+            snpinfotmp.revs[k] = false;
+          } else {
+            snpinfotmp.rstr[k] = -9;
+            snpinfotmp.revs[k] = false;
+          }
+        }
+        snpinfo.push_back(snpinfotmp);
+      } else {
+        if ((snpinfo[iter->second].snpchr != etmp._esi_chr[j]) || (snpinfo[iter->second].bp != etmp._esi_bp[j])) {
+          printf("ERROR: inconsistent physical positions of the SNP %s in different .esi files.\n",
+                 etmp._esi_rs[j].c_str());
+          exit(EXIT_FAILURE);
+        }
+        std::string a1 = etmp._esi_allele1[j];
+        std::string a2 = etmp._esi_allele2[j];
+        std::string a3 = snpinfo[iter->second].a1;
+        std::string a4 = snpinfo[iter->second].a2;
+        if (a1 == a3 && a2 == a4) {
+          snpinfo[iter->second].rstr[i] = j;
+        } else if (a1 == a4 && a2 == a3) {
+          snpinfo[iter->second].rstr[i] = j;
+          snpinfo[iter->second].revs[i] = true;
+        } else {
+          ex_snp.push_back(etmp._esi_rs[j]);
+          ex_map.insert(std::pair<std::string, int>(etmp._esi_rs[j], ex_counter));
+          ex_counter = ex_map.size();
+          in_map.erase(iter->first);
+        }
+      }
+    }
+  }
+  if (in_map.size() + ex_map.size() != snpinfo.size()) {
+    printf("ERROR: bugs found in allele check. please report.\n");
+    exit(EXIT_FAILURE);
+  }
+  long ttl_snp_common = snpinfo.size();
+  std::string failName = "failed.snp.list";
+  FILE* failfptr = fopen(failName.c_str(), "w");
+  if (failfptr == nullptr) {
+    printf("ERROR: failed in open file %s.\n", failName.c_str());
+    exit(EXIT_FAILURE);
+  }
+  std::vector<smr_snpinfo> snpinfo_adj;
+  snpinfo_adj.resize(in_map.size());
+  int ids = 0;
+  for (int i = 0; i < snpinfo.size(); i++) {
+    iter = in_map.find(snpinfo[i].snprs);
+    if (iter != in_map.end()) {
+      snpinfo_adj[ids++] = snpinfo[i];
+    } else {
+      std::string snpstr = std::string(snpinfo[i].snprs) + '\n';
+      if (fputs_checked(snpstr.c_str(), failfptr)) {
+        printf("ERROR: in writing file %s .\n", failName.c_str());
+        exit(EXIT_FAILURE);
+      }
+      if (snpinfo[i].a1) free2(&snpinfo[i].a1);
+      if (snpinfo[i].a2) free2(&snpinfo[i].a2);
+      if (snpinfo[i].snprs) free2(&snpinfo[i].snprs);
+      if (snpinfo[i].rstr) free2(&snpinfo[i].rstr);
+      if (snpinfo[i].revs) free2(&snpinfo[i].revs);
+    }
+  }
+  snpinfo.swap(snpinfo_adj);
+  snpinfo_adj.clear();
+  fclose(failfptr);
+
+  printf(
+      "A total of %ld SNPs to be included from %ld esi files (%ld SNPs failed in allele check. %ld SNPs retained for "
+      "analysis).\n",
+      ttl_snp_common, besds.size(), ex_snp.size(), in_map.size());
+  printf("%ld SNPs that failed in allele check are saved in file %s.\n", ex_snp.size(), failName.c_str());
+}
+int comp_epi(const void* a, const void* b) {
+  return (((*(smr_probeinfo*)a).probechr > (*(smr_probeinfo*)b).probechr) ||
+          (((*(smr_probeinfo*)a).probechr == (*(smr_probeinfo*)b).probechr) &&
+           ((*(smr_probeinfo*)a).bp > (*(smr_probeinfo*)b).bp)))
+             ? 1
+             : -1;
+}
+void get_BesdHeaders(char* besdFileName, std::vector<int>& headers)  //
+{
+  headers.resize(RESERVEDUNITS);
+  FILE* besd = fopen(besdFileName, "rb");
+  if (besd == nullptr) {
+    exit(EXIT_FAILURE);
+  }
+  printf("Reading eQTL summary data from %s. \n", besdFileName);
+  if (fread(&headers[0], sizeof(int), RESERVEDUNITS, besd) < 1) {
+    printf("ERROR: File %s read failed!\n", besdFileName);
+    exit(EXIT_FAILURE);
+  }
+  fclose(besd);
+}
+void check_besds_format(std::vector<std::string>& besds, std::vector<int>& format, std::vector<int>& smpsize) {
+  char inputname[FNAMESIZE];
+  format.clear();
+  smpsize.clear();
+  std::vector<int> headers;
+  for (int i = 0; i < besds.size(); i++) {
+    std::string tmpstr = besds[i] + ".besd";
+    memcpy(inputname, tmpstr.c_str(), tmpstr.length() + 1);
+    get_BesdHeaders(inputname, headers);
+    format.push_back(headers[0]);
+    if (headers[0] == DENSE_FILE_TYPE_1 || headers[0] == SPARSE_FILE_TYPE_3F) smpsize.push_back(-9);
+    else smpsize.push_back(headers[1]);
+  }
+}
+void extract_prb_sparse(FILE* fptr, std::uint64_t pid, std::uint64_t probnum, std::vector<std::uint32_t>& row_ids,
+                        std::vector<float>& betases) {
+  row_ids.clear();
+  betases.clear();
+  fseek(fptr, 0L, SEEK_SET);
+  std::uint32_t indicator = readuint32(fptr);
+  if (indicator == SPARSE_FILE_TYPE_3F || indicator == SPARSE_FILE_TYPE_3) {
+    int infoLen = sizeof(std::uint32_t);
+    if (indicator == SPARSE_FILE_TYPE_3) {
+      infoLen = RESERVEDUNITS * sizeof(int);
+      int length = (RESERVEDUNITS - 1) * sizeof(int);
+      char* indicators = new char[length];
+      fread(indicators, sizeof(int), (RESERVEDUNITS - 1), fptr);
+      int* tmp = (int*)indicators;
+      int ss = *tmp++;
+      if (ss != -9) {
+        printf("The sample size is %d.\n", ss);
+      }
+      delete[] indicators;
+    }
+
+    std::uint64_t colNum = (probnum << 1) + 1;
+    std::uint64_t valnum = readuint64(fptr);
+    fseek(fptr, (pid << 1) * sizeof(std::uint64_t), SEEK_CUR);
+    std::uint64_t betaStart = readuint64(fptr);
+    std::uint64_t seStart = readuint64(fptr);
+    long num = seStart - betaStart;
+    if (num > 0) {
+      row_ids.resize(num);
+      betases.resize(2 * num);
+      std::uint64_t rowSTART = infoLen + sizeof(std::uint64_t) + colNum * sizeof(std::uint64_t);
+      std::uint64_t valSTART =
+          infoLen + sizeof(std::uint64_t) + colNum * sizeof(std::uint64_t) + valnum * sizeof(std::uint32_t);
+      fseek(fptr, rowSTART + betaStart * sizeof(std::uint32_t), SEEK_SET);
+      fread(&row_ids[0], sizeof(std::uint32_t), num, fptr);
+      fseek(fptr, valSTART + betaStart * sizeof(float), SEEK_SET);
+      fread(&betases[0], sizeof(float), 2 * num, fptr);
+    }
+  } else {
+    printf("ERROR: OSCA format. please use OSCA to do this analysis.\n");
+    exit(EXIT_FAILURE);
+  }
+}
+void extract_prb_dense(FILE* fptr, std::uint64_t pid, std::uint64_t epinum, std::uint64_t esinum,
+                       std::vector<float>& betases) {
+  if (epinum == 0 || esinum == 0) {
+    printf("ERROR: .epi file or .esi file is empty. please check.\n");
+    exit(EXIT_FAILURE);
+  }
+
+  fseek(fptr, 0L, SEEK_SET);
+  std::uint32_t indicator = readuint32(fptr);
+  if (indicator == DENSE_FILE_TYPE_1 || indicator == DENSE_FILE_TYPE_3) {
+    if (indicator == DENSE_FILE_TYPE_3) {
+      int length = (RESERVEDUNITS - 1) * sizeof(int);
+      char* indicators = new char[length];
+      fread(indicators, sizeof(int), (RESERVEDUNITS - 1), fptr);
+      int* tmp = (int*)indicators;
+      int ss = *tmp++;
+      if (ss != -9) {
+        printf("The sample size is %d.\n", ss);
+      }
+      delete[] indicators;
+    }
+    int infoLen = sizeof(std::uint32_t);
+    if (indicator == DENSE_FILE_TYPE_3) infoLen = RESERVEDUNITS * sizeof(int);
+
+    betases.resize(2 * esinum);
+    fseek(fptr, ((pid * esinum) << 3) + infoLen, SEEK_SET);
+    fread(&betases[0], sizeof(float), 2 * esinum, fptr);
+  } else {
+    printf("ERROR: OSCA format. please use OSCA to do this analysis.\n");
+    exit(EXIT_FAILURE);
+  }
+}
+
+bool pcc(MatrixXd& PCC, float* buffer_beta, float* buffer_se, long snpnum, long cohortnum, double pmecs, int nmecs) {
+  // pearson correlation with pairwise.complete.obs
+  double zmecs = qchisq(pmecs, 1);
+  std::vector<double> beta1, beta2;
+  std::vector<int> pairsNoCor1, pairsNoCor2;
+  double sumcor = 0.0;
+  int pairHasCorNUm = 0;
+  for (int i = 0; i < cohortnum; i++)
+    for (int j = i + 1; j < cohortnum; j++) {
+      beta1.clear();
+      beta2.clear();
+      for (int k = 0; k < snpnum; k++) {
+        double sei = buffer_se[i * snpnum + k];
+        double betai = buffer_beta[i * snpnum + k];
+        double sej = buffer_se[j * snpnum + k];
+        double betaj = buffer_beta[j * snpnum + k];
+        if (fabs(sei + 9) > 1e-6 && fabs(sej + 9) > 1e-6) {
+          double zi = betai / sei;
+          double zj = betaj / sej;
+          zi *= zi;
+          zj *= zj;
+          if (zi < zmecs && zj < zmecs) {
+            beta1.push_back(betai);
+            beta2.push_back(betaj);
+          }
+        }
+      }
+      if (beta1.size() < nmecs) {
+        // printf("WARNING: %ld SNPs in common between cohort %i and cohort %d (cohort number stats form
+        // 0).\n",beta1.size(),i,j); printf("The correlation value of cohort %d and cohort %d would be imputed with the
+        // mean of all the correlation values excluding the diagnoal.\n",i,j);
+        pairsNoCor1.push_back(i);
+        pairsNoCor2.push_back(j);
+        PCC(i, j) = PCC(j, i) = 0;
+      } else {
+        double corrtmp = cor(beta1, beta2);
+        sumcor += corrtmp;
+        PCC(i, j) = PCC(j, i) = corrtmp;
+        pairHasCorNUm++;
+      }
+    }
+  if (pairsNoCor1.size() > 0) {
+    // printf("WARNING: %ld cohort pairs didn't get enough common SNPs to calculate the
+    // correlation.\n",pairsNoCor1.size());
+    if (pairHasCorNUm == 0) {
+      // printf("ERROR: at least %d null SNPs (e.g. PeQTL > %f) are required to estimate the sampling correlation
+      // between data sets.\n",nmecs,pmecs); exit(EXIT_FAILURE);
+      return false;
+    }
+    double corMean = sumcor / pairHasCorNUm;
+    // printf("WARNING: These missing correlation values are imputed with the mean %f.\n",corMean);
+    for (int i = 0; i < pairsNoCor1.size(); i++) {
+      int p1 = pairsNoCor1[i];
+      int p2 = pairsNoCor2[i];
+      PCC(p1, p2) = PCC(p2, p1) = corMean;
+    }
+  }
+  for (int i = 0; i < cohortnum; i++) PCC(i, i) = 1;
+  return true;
+}
+void subMatrix_symm(MatrixXd& to, MatrixXd& from, std::vector<int>& idx) {
+  long num = idx.size();
+  if (num > from.cols()) {
+    printf("ERROR: to extract sub-matrix. the size of index %ld is larger than the matrix dimension (%ld,%ld).\n", num,
+           from.rows(), from.cols());
+    exit(EXIT_FAILURE);
+  } else if (num == 0) {
+    printf("ERROR: the size of index is 0.\n");
+    exit(EXIT_FAILURE);
+  } else {
+    to.resize(num, num);
+    for (int i = 0; i < num; i++)
+      for (int j = i; j < num; j++) to(i, j) = to(j, i) = from(idx[i], idx[j]);
+  }
+}
+bool mecs_per_prob(float* buffer_beta, float* buffer_se, long snpnum, long cohortnum, double pmecs,
+                   std::vector<int>& noninvertible, std::vector<int>& negativedeno, int nmecs) {
+  MatrixXd Corr(cohortnum, cohortnum);
+  // printf("Estimate the cohort correlation using the beta values of pair-wised common SNPs.\n");
+  // printf("We exclude the significant common SNPs with a p-value threshold %e to estimate the correlation
+  // matrix.\n",pmecs);
+  bool enoughsnp = pcc(Corr, buffer_beta, buffer_se, snpnum, cohortnum, pmecs, nmecs);
+  if (!enoughsnp) return false;
+// std::cout<<Corr<<std::endl;
+#pragma omp parallel for
+  for (int j = 0; j < snpnum; j++) {
+    std::vector<double> ses, betas;
+    std::vector<int> keep;
+    // MatrixXd Corr_work = Corr;
+    MatrixXd Corr_work;
+    int nmiss = 0, miss = 0;
+    for (int k = 0; k < cohortnum; k++) {
+      double se = buffer_se[k * snpnum + j];
+      double beta = buffer_beta[k * snpnum + j];
+      buffer_se[k * snpnum + j] = -9;
+      if (fabs(se + 9) > 1e-6) {
+        ses.push_back(se);
+        betas.push_back(beta);
+        keep.push_back(k);
+        nmiss++;
+      } else {
+        // removeRow(Corr_work, k-miss);
+        // removeColumn(Corr_work, k-miss);
+        miss++;
+      }
+    }
+
+    if (nmiss == 1) {
+      buffer_beta[j] = betas[0];
+      buffer_se[j] = ses[0];
+    } else if (nmiss > 1) {
+      if (nmiss < cohortnum) subMatrix_symm(Corr_work, Corr, keep);
+      else if (nmiss == cohortnum) Corr_work = Corr;
+      else {
+        printf("Can't happen. I can guarantee!\n");
+      }
+      VectorXd sev(ses.size());
+      for (int k = 0; k < ses.size(); k++) sev(k) = ses[k];
+      MatrixXd W = sev * sev.transpose();
+      W = W.array() * Corr_work.array();
+      bool determinant_zero = false;
+      inverse_V(W, determinant_zero);
+      if (determinant_zero) noninvertible.push_back(j);
+      double deno = W.sum();
+      if (deno <= 0) {
+        negativedeno.push_back(j);
+      } else {
+        VectorXd colsum = W.colwise().sum();
+        double numerator = 0.0;
+        for (int k = 0; k < betas.size(); k++) numerator += colsum(k) * betas[k];
+        buffer_beta[j] = numerator / deno;
+        buffer_se[j] = 1 / sqrt(deno);
+      }
+    }
+  }
+  return true;
+}
+void meta_per_prob(float* buffer_beta, float* buffer_se, long snpnum, long cohortnum) {
+#pragma omp parallel for
+  for (size_t j = 0; j < snpnum; j++) {
+    double numerator = 0.0;
+    double deno = 0.0;
+    int nmiss = 0;
+    for (int k = 0; k < cohortnum; k++) {
+      double se = buffer_se[k * snpnum + j];
+      double beta = buffer_beta[k * snpnum + j];
+      buffer_se[k * snpnum + j] = -9;
+      if (fabs(se + 9) > 1e-6) {
+        double tmp2 = se * se;
+        deno += 1 / tmp2;
+        numerator += beta / tmp2;
+        nmiss++;
+      }
+    }
+    if (nmiss > 0) {
+      buffer_beta[j] = numerator / deno;
+      buffer_se[j] = 1 / sqrt(deno);
+    }
+  }
+}
+struct sort_snpinfo {
+  inline bool operator()(const smr_snpinfo& a, const smr_snpinfo& b) {
+    return ((a.snpchr < b.snpchr) || ((a.snpchr == b.snpchr) && (a.bp < b.bp)));
+  }
+};
+struct sort_probeinfo {
+  inline bool operator()(const smr_probeinfo& a, const smr_probeinfo& b) {
+    return ((a.probechr < b.probechr) || ((a.probechr == b.probechr) && (a.bp < b.bp)));
+  }
+};
+
+void meta(char* besdlistFileName, char* outFileName, int meta_mth, double pthresh, bool cis_flag, int cis_itvl,
+          int nmecs, char* problstName, char* problst2exclde, char* genelistName, int chr, int prbchr,
+          const char* prbname, char* fromprbname, char* toprbname, int prbWind, int fromprbkb, int toprbkb,
+          bool prbwindFlag, char* genename, char* snplstName, char* snplst2exclde, int snpchr, char* snprs,
+          char* fromsnprs, char* tosnprs, int snpWind, int fromsnpkb, int tosnpkb, bool smpwindFlag) {
+  cis_flag = true;  // for later update. !!!
+  printf("NOTE: Only the data in the cis-region would be used.\n");
+
+  std::string analysisType = "";
+  if (meta_mth) analysisType = "MeCS";
+  else analysisType = "Meta";
+  std::vector<std::string> besds;
+  std::vector<smr_snpinfo> snpinfo;
+  std::vector<smr_probeinfo> probeinfo;
+  std::vector<std::uint64_t> nprb, nsnp;  // store the total number in besd file.
+  std::vector<std::vector<int>> lookup;
+
+  read_msglist(besdlistFileName, besds, "eQTL summary file names");
+  if (besds.size() <= 1) {
+    printf("ERROR: at least two eQTL summary files are required in the list %s.\n", besdlistFileName);
+    exit(EXIT_FAILURE);
+  }
+  printf("%ld eQTL summary files are included.\n", besds.size());
+
+  printf("Checking the BESD format...\n");
+  std::vector<int> format, smpsize;
+  check_besds_format(besds, format, smpsize);
+  int label = -1;
+  for (int i = 0; i < format.size(); i++) {
+    if (format[i] == DENSE_FILE_TYPE_1 || format[i] == DENSE_FILE_TYPE_3) {
+      if (label == -1) {
+        label = 0;
+      } else if (label == 1) {
+        label = 2;
+        break;
+      }
+
+    } else if (format[i] == SPARSE_FILE_TYPE_3F || format[i] == SPARSE_FILE_TYPE_3) {
+      if (label == -1) {
+        label = 1;
+      } else if (label == 0) {
+        label = 2;
+        break;
+      }
+    } else {
+      printf("ERROR: some BESDs are of old sparse format. please use SMR to re-make it.\n");
+      exit(EXIT_FAILURE);
+    }
+  }
+
+  if (meta_mth) label = 1;  // for later update. !!!!
+
+  combine_epi(probeinfo, besds, nprb, problstName, problst2exclde, genelistName, chr, prbchr, prbname, fromprbname,
+              toprbname, prbWind, fromprbkb, toprbkb, prbwindFlag, genename);
+  combine_esi(snpinfo, besds, nsnp, snplstName, snplst2exclde, chr, snpchr, snprs, fromsnprs, tosnprs, snpWind,
+              fromsnpkb, tosnpkb, smpwindFlag);
+  if (probeinfo.size() == 0) {
+    printf("ERROR: No probe to be included!\n");
+    exit(EXIT_FAILURE);
+  }
+  std::sort(probeinfo.begin(), probeinfo.end(), sort_probeinfo());
+  if (snpinfo.size() == 0) {
+    printf("ERROR: No SNP to be included!\n");
+    exit(EXIT_FAILURE);
+  }
+  std::sort(snpinfo.begin(), snpinfo.end(), sort_snpinfo());
+
+  long besdNum = besds.size();
+  long metaPrbNum = probeinfo.size();
+  long metaSNPnum = snpinfo.size();
+
+  printf("\nGenerating the epi file...\n");
+
+  std::string epiName = std::string(outFileName) + ".epi";
+  FILE* efile = fopen(epiName.c_str(), "w");
+  if (efile == nullptr) exit(EXIT_FAILURE);
+  for (int i = 0; i < probeinfo.size(); i++) {
+    std::string chrstr;
+    if (probeinfo[i].probechr == 23) chrstr = "X";
+    else if (probeinfo[i].probechr == 24) chrstr = "Y";
+    else chrstr = atosm(probeinfo[i].probechr);
+
+    std::string str = chrstr + '\t' + probeinfo[i].probeId + '\t' + atos(0) + '\t' + atosm(probeinfo[i].bp) + '\t' +
+                      probeinfo[i].genename + '\t' + (probeinfo[i].orien == '*' ? "NA" : atos(probeinfo[i].orien)) +
+                      '\n';
+    if (fputs_checked(str.c_str(), efile)) {
+      printf("ERROR: writing file %s failed.\n", epiName.c_str());
+      exit(EXIT_FAILURE);
+    }
+  }
+  fclose(efile);
+  printf("%ld probes have been saved in the file %s .\n", probeinfo.size(), epiName.c_str());
+
+  printf("\nGenerating the esi file...\n");
+  std::string esiName = std::string(outFileName) + ".esi";
+  efile = fopen(esiName.c_str(), "w");
+  if (efile == nullptr) exit(EXIT_FAILURE);
+  for (int i = 0; i < snpinfo.size(); i++) {
+    std::string chrstr;
+    if (snpinfo[i].snpchr == 23) chrstr = "X";
+    else if (snpinfo[i].snpchr == 24) chrstr = "Y";
+    else chrstr = atosm(snpinfo[i].snpchr);
+    std::string str = chrstr + '\t' + snpinfo[i].snprs + '\t' + atos(0) + '\t' + atosm(snpinfo[i].bp) + '\t' +
+                      snpinfo[i].a1 + '\t' + snpinfo[i].a2 + '\t' +
+                      (fabs(snpinfo[i].freq + 9) > 1e-6 ? atos(snpinfo[i].freq) : "NA") + '\n';
+    if (fputs_checked(str.c_str(), efile)) {
+      printf("ERROR: writing file %s failed.\n", esiName.c_str());
+      exit(EXIT_FAILURE);
+    }
+  }
+  fclose(efile);
+  printf("%ld SNPs have been saved in the file %s .\n", snpinfo.size(), esiName.c_str());
+
+  lookup.resize(besdNum);
+  for (int i = 0; i < besdNum; i++) lookup[i].resize(nsnp[i]);
+  for (int i = 0; i < besdNum; i++)
+    for (int j = 0; j < lookup[i].size(); j++) lookup[i][j] = -9;
+  for (int i = 0; i < metaSNPnum; i++) {
+    for (int j = 0; j < besdNum; j++) {
+      int tmpval = snpinfo[i].rstr[j];
+      if (tmpval >= 0) {
+        if (tmpval >= lookup[j].size()) {
+          printf("ERROR: out of bundary error.\n");
+          exit(1);
+        }
+        lookup[j][tmpval] = i;
+      }
+    }
+  }
+
+  printf("\nPerforming %s analysis (the result will be saved in BESD format)....\n", analysisType.c_str());
+  if (meta_mth) {
+    printf("Estimate the cohort correlation using the beta values of pair-wised common SNPs.\n");
+    printf(
+        "We exclude the significant common SNPs with a p-value threshold %6.2e to estimate the correlation matrix.\n",
+        pthresh);
+  }
+  FILE** fptrs = (FILE**)malloc(sizeof(FILE*) * besds.size());
+  for (int i = 0; i < besdNum; i++) {
+    std::string besdFileName = besds[i] + ".besd";
+    fptrs[i] = fopen(besdFileName.c_str(), "rb");
+    if (fptrs[i] == nullptr) {
+      printf("ERROR: in opening file %s .\n", besdFileName.c_str());
+      exit(EXIT_FAILURE);
+    }
+  }
+  std::vector<std::uint64_t> cols;
+  std::vector<std::uint32_t> rowids;
+  std::vector<float> val;
+  std::string besdName = std::string(outFileName) + ".besd";
+  efile = fopen(besdName.c_str(), "wb");
+  if (efile == nullptr) exit(EXIT_FAILURE);
+
+  std::uint32_t filetype = SPARSE_FILE_TYPE_3;
+  cols.resize((metaPrbNum << 1) + 1);
+  cols[0] = 0;
+
+  int nresv = RESERVEDUNITS;
+  std::vector<int> ten_ints(nresv);
+  ten_ints[0] = filetype;
+  ten_ints[1] = -9;
+  ten_ints[2] = (int)snpinfo.size();
+  ten_ints[3] = (int)probeinfo.size();
+  for (int i = 4; i < nresv; i++) ten_ints[i] = -9;
+  fwrite(&ten_ints[0], sizeof(int), nresv, efile);
+
+  float* buffer_beta = (float*)malloc(sizeof(float) * besdNum * metaSNPnum);
+  if (buffer_beta == nullptr) {
+    printf("ERROR: memory allocation failed for beta values.\n");
+    exit(EXIT_FAILURE);
+  }  // probe major
+
+  float* buffer_se = (float*)malloc(sizeof(float) * besdNum * metaSNPnum);
+  if (buffer_se == nullptr) {
+    printf("ERROR: memory allocation failed for SEs.\n");
+    exit(EXIT_FAILURE);
+  }
+  for (int i = 0; i < besdNum * metaSNPnum; i++) buffer_se[i] = -9;
+  std::vector<std::string> noninvtb_prbs;
+  std::vector<std::string> nega_prbs;
+  std::vector<std::string> snpdeficent;
+  double cr = 0.0;
+  for (int i = 0; i < metaPrbNum; i++) {
+    progress(i, cr, (int)metaPrbNum);
+
+    // printf("processing with probe %s...\n",probeinfo[i].probeId);
+    std::vector<float> betases;
+    std::vector<std::uint32_t> row_ids;
+    int probebp = probeinfo[i].bp;
+    int probechr = probeinfo[i].probechr;
+    long cohortnum = 0;
+    for (int j = 0; j < besds.size(); j++) {
+      int pid = probeinfo[i].ptr[j];
+      betases.clear();
+      row_ids.clear();
+      if (pid >= 0) {
+        if (format[j] == SPARSE_FILE_TYPE_3 || format[j] == SPARSE_FILE_TYPE_3F) {
+          extract_prb_sparse(fptrs[j], (std::uint64_t)pid, nprb[j], row_ids, betases);
+          long num = row_ids.size();
+          if (num == 0) {
+            // printf("WARNING: empty probe %s found in the BESD file %s.\n",probeinfo[i].probeId,besds[j].c_str());
+            continue;
+          }
+          long alignnum = 0;
+          /*
+          if( cis_flag) {
+              printf("Extract the cis-region of probe %s in the BESD file %s.\n",probeinfo[i].probeId,besds[j].c_str());
+          } else {
+              printf("Extract the eQTLs of probe %s in the BESD file %s.\n",probeinfo[i].probeId,besds[j].c_str());
+          }
+           */
+          for (int k = 0; k < num; k++) {
+            // align each cohort to the buffer. we don't have -9 of se from sparse.
+            int idx = lookup[j][row_ids[k]];
+            if (idx >= 0) {
+              int snpchr = snpinfo[idx].snpchr;
+              int snpbp = snpinfo[idx].bp;
+              if (cis_flag) {
+                // extract cis if mecs
+                int startpos = (probebp - cis_itvl * 1000) > 0 ? (probebp - cis_itvl * 1000) : 0;
+                int endpos = probebp + cis_itvl * 1000;
+                if (snpchr == probechr && snpbp >= startpos && snpbp <= endpos) {
+                  if (snpinfo[idx].revs[j]) buffer_beta[cohortnum * metaSNPnum + idx] = -1.0 * betases[k];
+                  else buffer_beta[cohortnum * metaSNPnum + idx] = betases[k];
+                  buffer_se[cohortnum * metaSNPnum + idx] = betases[k + num];
+                  alignnum++;
+                }
+              } else {
+                if (snpinfo[idx].revs[j]) buffer_beta[cohortnum * metaSNPnum + idx] = -1.0 * betases[k];
+                else buffer_beta[cohortnum * metaSNPnum + idx] = betases[k];
+                buffer_se[cohortnum * metaSNPnum + idx] = betases[k + num];
+                alignnum++;
+              }
+            }
+          }
+          /*
+          if(alignnum==0) {
+              printf("No eQTLs extracted from probe %s in the BESD file %s for %s
+          analysis.\n",probeinfo[i].probeId,besds[j].c_str(),analysisType.c_str()); continue; } else { printf("%ld eQTLs
+          extracted from probe %s in the BESD file %s for %s
+          analysis.\n",alignnum,probeinfo[i].probeId,besds[j].c_str(),analysisType.c_str());
+          }
+           */
+        } else if (format[j] == DENSE_FILE_TYPE_1 || format[j] == DENSE_FILE_TYPE_3) {
+          extract_prb_dense(fptrs[j], (std::uint64_t)pid, nprb[j], nsnp[j], betases);
+          // printf("%llu eQTLs extracted from probe %s in the BESD file
+          // %s.\n",nsnp[j],probeinfo[i].probeId,besds[j].c_str());
+          long alignnum = 0;
+          /*
+          if( cis_flag) {
+              printf("Extract the cis-region of probe %s in the file %s.\n",probeinfo[i].probeId,besds[j].c_str());
+          } else {
+              printf("Extract the eQTLs of probe %s in the file %s.\n",probeinfo[i].probeId,besds[j].c_str());
+          }
+           */
+          for (int k = 0; k < nsnp[j]; k++) {
+            int idx = lookup[j][k];
+            if (idx >= 0) {
+              int snpchr = snpinfo[idx].snpchr;
+              int snpbp = snpinfo[idx].bp;
+              if (cis_flag) {
+                // extract cis if mecs
+                int startpos = (probebp - cis_itvl * 1000) > 0 ? (probebp - cis_itvl * 1000) : 0;
+                int endpos = probebp + cis_itvl * 1000;
+                if (snpchr == probechr && snpbp >= startpos && snpbp <= endpos) {
+                  if (snpinfo[idx].revs[j]) buffer_beta[cohortnum * metaSNPnum + idx] = -1.0 * betases[k];
+                  else buffer_beta[cohortnum * metaSNPnum + idx] = betases[k];
+                  buffer_se[cohortnum * metaSNPnum + idx] = betases[k + nsnp[j]];
+                  alignnum++;
+                }
+              } else {
+                if (snpinfo[idx].revs[j]) buffer_beta[cohortnum * metaSNPnum + idx] = -1.0 * betases[k];
+                else buffer_beta[cohortnum * metaSNPnum + idx] = betases[k];
+                buffer_se[cohortnum * metaSNPnum + idx] = betases[k + nsnp[j]];
+              }
+            }
+          }
+          /*
+          if(alignnum==0) {
+              printf("no eQTLs extracted from probe %s in the BESD file %s for %s
+          analysis.\n",probeinfo[i].probeId,besds[j].c_str(),analysisType.c_str()); continue; } else { printf("%ld eQTLs
+          extracted from probe %s in the BESD file %s for %s
+          analysis.\n",alignnum,probeinfo[i].probeId,besds[j].c_str(),analysisType.c_str());
+          }*/
+        }
+        cohortnum++;
+      } else {
+        // printf("probe %s is not in the file %s.\n",probeinfo[i].probeId,besds[j].c_str());
+      }
+    }
+    if (cohortnum == 0) {
+      // printf("No information of probe %s is included from any cohort for %s
+      // analysis.\n\n",probeinfo[i].probeId,analysisType.c_str());
+    } else if (cohortnum == 1) {
+      // printf("The information of probe %s is included from %ld / %ld cohorts for %s
+      // analysis.\n",probeinfo[i].probeId,cohortnum,besds.size(),analysisType.c_str()); printf("The information of the
+      // probe %s would be saved in the result.\n\n",probeinfo[i].probeId);
+
+    } else if (cohortnum > 1) {
+      // printf("The information of probe %s is included from %ld / %ld cohorts for %s
+      // analysis.\n",probeinfo[i].probeId,cohortnum,besds.size(),analysisType.c_str());
+      if (meta_mth) {
+        // printf("Performing %s analysis of probe %s...\n",analysisType.c_str(), probeinfo[i].probeId);
+        std::vector<int> noninvertible, negativedeno;
+        bool mecsflag =
+            mecs_per_prob(buffer_beta, buffer_se, metaSNPnum, cohortnum, pthresh, noninvertible, negativedeno, nmecs);
+        if (!mecsflag) snpdeficent.push_back(probeinfo[i].probeId);
+        else {
+          if (noninvertible.size() > 0) {
+            // printf("%ld SNPs of probe %s have non-invertible S matrix.\n",noninvertible.size(),
+            // probeinfo[i].probeId);
+            noninvtb_prbs.push_back(probeinfo[i].probeId);
+          }
+          if (negativedeno.size() > 0) {
+            // printf("%ld SNPs of probe %s have negative 1'inv(S)1 .\n",negativedeno.size(), probeinfo[i].probeId);
+            nega_prbs.push_back(probeinfo[i].probeId);
+          }
+        }
+        // printf("end of %s analysis of probe %s.\n\n",analysisType.c_str(), probeinfo[i].probeId);
+      } else {
+        // printf("Performing %s analysis of probe %s...\n",analysisType.c_str(), probeinfo[i].probeId);
+        meta_per_prob(buffer_beta, buffer_se, metaSNPnum, cohortnum);
+        // printf("End of %s analysis of probe %s.\n\n",analysisType.c_str(), probeinfo[i].probeId);
+      }
+    }
+
+    std::vector<float> tmpse;
+    std::vector<std::uint32_t> tmprid;
+    for (int k = 0; k < metaSNPnum; k++) {
+      if (fabs(buffer_se[k] + 9) > 1e-6) {
+        val.push_back(buffer_beta[k]);
+        rowids.push_back(k);
+        tmpse.push_back(buffer_se[k]);
+        tmprid.push_back(k);
+        buffer_se[k] = -9;
+      }
+    }
+    for (int k = 0; k < tmpse.size(); k++) {
+      val.push_back(tmpse[k]);
+      rowids.push_back(tmprid[k]);
+    }
+    std::uint64_t real_num = tmpse.size();
+    cols[(i << 1) + 1] = real_num + cols[i << 1];
+    cols[i + 1 << 1] = (real_num << 1) + cols[i << 1];
+  }
+
+  std::uint64_t valNum = val.size();
+  fwrite(&valNum, sizeof(std::uint64_t), 1, efile);
+  fwrite(&cols[0], sizeof(std::uint64_t), cols.size(), efile);
+  fwrite(&rowids[0], sizeof(std::uint32_t), rowids.size(), efile);
+  fwrite(&val[0], sizeof(float), val.size(), efile);
+  if (snpdeficent.size() > 0) {
+    std::string filename = std::string(outFileName) + ".nmecs" + atos(nmecs) + ".probe.list";
+    FILE* tmpfile = fopen(filename.c_str(), "w");
+    if (!tmpfile) {
+      printf("ERROR: open file %s.\n", filename.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int t = 0; t < snpdeficent.size(); t++) {
+      std::string str = snpdeficent[t] + '\n';
+      fputs(str.c_str(), tmpfile);
+    }
+    fclose(tmpfile);
+  }
+
+  if (noninvtb_prbs.size() > 0) {
+    // printf("\nWARNING: %ld probes have at least one eQTL whose S is non-invertible.\n",noninvtb_prbs.size());
+    std::string filename = std::string(outFileName) + ".non-invertible.probe.list";
+    FILE* tmpfile = fopen(filename.c_str(), "w");
+    if (!tmpfile) {
+      printf("ERROR: open file %s.\n", filename.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int t = 0; t < noninvtb_prbs.size(); t++) {
+      std::string str = noninvtb_prbs[t] + '\n';
+      fputs(str.c_str(), tmpfile);
+    }
+    fclose(tmpfile);
+    // printf("These probes are saved in file %s.\n",filename.c_str());
+  }
+
+  if (nega_prbs.size() > 0) {
+    // printf("\nWARNING: %ld probes have at least one eQTL whose 1'inv(S)1 is negative .\n",nega_prbs.size());
+    // printf("WARNING: That means we can't get SE by doing square-root.\n");
+    // printf("WARNING: In term of such case we set effect size as 0 and SE as missing (-9).\n");
+    std::string filename = std::string(outFileName) + ".negative.probe.list";
+    FILE* tmpfile = fopen(filename.c_str(), "w");
+    if (!tmpfile) {
+      printf("ERROR: open file %s.\n", filename.c_str());
+      exit(EXIT_FAILURE);
+    }
+    for (int t = 0; t < nega_prbs.size(); t++) {
+      std::string str = nega_prbs[t] + '\n';
+      fputs(str.c_str(), tmpfile);
+    }
+    fclose(tmpfile);
+    // printf("These probes are saved in file %s.\n",filename.c_str());
+  }
+
+  for (int i = 0; i < probeinfo.size(); i++) {
+    if (probeinfo[i].genename) free2(&probeinfo[i].genename);
+    if (probeinfo[i].probeId) free2(&probeinfo[i].probeId);
+    if (probeinfo[i].ptr) free2(&probeinfo[i].ptr);
+    if (probeinfo[i].bfilepath) free2(&probeinfo[i].bfilepath);
+    if (probeinfo[i].esdpath) free2(&probeinfo[i].esdpath);
+  }
+  for (int i = 0; i < snpinfo.size(); i++) {
+    if (snpinfo[i].a1) free2(&snpinfo[i].a1);
+    if (snpinfo[i].a2) free2(&snpinfo[i].a2);
+    if (snpinfo[i].snprs) free2(&snpinfo[i].snprs);
+    if (snpinfo[i].rstr) free2(&snpinfo[i].rstr);
+    if (snpinfo[i].revs) free2(&snpinfo[i].revs);
+  }
+  for (int i = 0; i < besds.size(); i++) {
+    fclose(fptrs[i]);
+  }
+  fclose(efile);
+  free(fptrs);
+  free(buffer_se);
+  free(buffer_beta);
+
+  printf("The meta-analysed eQTL results of %ld probes and %ld SNPs have been saved in the file %s.\n", metaPrbNum,
+         metaSNPnum, besdName.c_str());
+}
+
+void read_epi4u(eqtlInfo* eqtlinfo, std::string epifile) {
+  std::ifstream epi(epifile.c_str());
+  if (!epi) throw("ERROR: can not open the file [" + epifile + "] to read.");
+  std::cout << "Reading eQTL probe information from [" + epifile + "]." << std::endl;
+  eqtlinfo->_epi_chr.clear();
+  eqtlinfo->_epi_prbID.clear();
+  eqtlinfo->_epi_gd.clear();
+  eqtlinfo->_epi_bp.clear();
+  eqtlinfo->_epi_gene.clear();
+  eqtlinfo->_epi_orien.clear();
+  eqtlinfo->_include.clear();
+  eqtlinfo->_probe_name_map.clear();
+
+  char buf[MAX_LINE_SIZE];
+  int lineNum(0);
+  while (!epi.eof()) {
+    epi.getline(buf, MAX_LINE_SIZE);
+    lineNum++;
+  }
+  if (buf[0] == '\0') lineNum--;
+  eqtlinfo->_probNum = lineNum;
+  std::cout << eqtlinfo->_probNum << " Probes to be included from [" + epifile + "]." << std::endl;
+
+  eqtlinfo->_epi_chr.resize(lineNum);
+  eqtlinfo->_epi_prbID.resize(lineNum);
+  eqtlinfo->_epi_gd.resize(lineNum);
+  eqtlinfo->_epi_bp.resize(lineNum);
+  eqtlinfo->_epi_gene.resize(lineNum);
+  eqtlinfo->_epi_orien.resize(lineNum);
+  eqtlinfo->_include.resize(lineNum);
+  epi.clear(std::ios::goodbit);
+  epi.seekg(0, std::ios::beg);
+  for (int i = 0; i < lineNum; i++) {
+    std::string tmpStr;
+    epi.getline(buf, MAX_LINE_SIZE);
+    std::istringstream iss(buf);
+    iss >> tmpStr;
+    if (tmpStr == "NA" || tmpStr == "na" || tmpStr == "-9") {
+      // printf("chromosome is \"NA\" in row %d.\n", i+1);
+      eqtlinfo->_epi_chr[i] = -9;
+    } else {
+      int tmpchr;
+      if (tmpStr == "X" || tmpStr == "x") tmpchr = 23;
+      else if (tmpStr == "Y" || tmpStr == "y") tmpchr = 24;
+      else tmpchr = atoi(tmpStr.c_str());
+      eqtlinfo->_epi_chr[i] = tmpchr;
+    }
+    iss >> tmpStr;
+    eqtlinfo->_include[i] = i;
+    if (eqtlinfo->_probe_name_map.find(tmpStr) != eqtlinfo->_probe_name_map.end()) {
+      std::cout << "Warning: Duplicated probe ID \"" + tmpStr + "\" ";
+      std::stringstream ss;
+      ss << tmpStr << "_" << i + 1;
+      tmpStr = ss.str();
+      std::cout << "has been changed to \"" + tmpStr + "\".\n";
+    }
+    eqtlinfo->_probe_name_map.insert(std::pair<std::string, int>(tmpStr, i));
+
+    eqtlinfo->_epi_prbID[i] = tmpStr;
+    iss >> tmpStr;
+    eqtlinfo->_epi_gd[i] = atoi(tmpStr.c_str());
+    iss >> tmpStr;
+    if (tmpStr == "NA" || tmpStr == "na" || tmpStr == "0") {
+      // printf("probe BP is \"NA\" in row %d.\n", i+1);
+      eqtlinfo->_epi_bp[i] = -9;
+    } else {
+      eqtlinfo->_epi_bp[i] = atoi(tmpStr.c_str());
+    }
+    iss >> tmpStr;
+    eqtlinfo->_epi_gene[i] = tmpStr.c_str();
+    iss >> tmpStr;
+    eqtlinfo->_epi_orien[i] = tmpStr.c_str()[0];
+  }
+
+  epi.close();
+}
+void read_esi4u(eqtlInfo* eqtlinfo, std::string esifile) {
+  std::ifstream esi(esifile.c_str());
+  if (!esi) throw("ERROR: can not open the file [" + esifile + "] to read.");
+  std::cout << "Reading eQTL SNP information from [" + esifile + "]." << std::endl;
+  eqtlinfo->_esi_chr.clear();
+  eqtlinfo->_esi_rs.clear();
+  eqtlinfo->_esi_gd.clear();
+  eqtlinfo->_esi_bp.clear();
+  eqtlinfo->_esi_allele1.clear();
+  eqtlinfo->_esi_allele2.clear();
+  eqtlinfo->_esi_include.clear();
+  eqtlinfo->_snp_name_map.clear();
+  eqtlinfo->_esi_freq.clear();
+
+  char buf[MAX_LINE_SIZE];
+  std::vector<std::string> vs_buf;
+  int lineNum(0);
+  bool ptrnullfrq = false;
+  while (!esi.eof()) {
+    esi.getline(buf, MAX_LINE_SIZE);
+    if (buf[0] != '\0') {
+      vs_buf.clear();
+      int col_num = split_string(buf, vs_buf, ", \t\n");
+      if (col_num != 6 && col_num != 7) {
+        printf("ERROR: the number of columns is incorrect in row %d!\n", lineNum + 1);
+        exit(EXIT_FAILURE);
+      }
+      if (vs_buf[0] == "NA" || vs_buf[0] == "na" || vs_buf[0] == "0") {
+        // printf(" chromosome is \"NA\" in row %d.\n",lineNum+1);
+        eqtlinfo->_esi_chr.push_back(-9);
+      } else {
+        int tmpchr;
+        if (vs_buf[0] == "X" || vs_buf[0] == "x") tmpchr = 23;
+        else if (vs_buf[0] == "Y" || vs_buf[0] == "y") tmpchr = 24;
+        else tmpchr = atoi(vs_buf[0].c_str());
+        eqtlinfo->_esi_chr.push_back(tmpchr);
+      }
+      if (vs_buf[1] == "NA" || vs_buf[1] == "na") {
+        printf("ERROR: the SNP name is \'NA\' in row %d.\n", lineNum + 1);
+        exit(EXIT_FAILURE);
+      }
+      if (eqtlinfo->_snp_name_map.find(vs_buf[1]) != eqtlinfo->_snp_name_map.end()) {
+        std::cout << "WARNING: Duplicated SNP ID \"" + vs_buf[1] + "\" ";
+        std::stringstream ss;
+        ss << vs_buf[1] << "_" << lineNum + 1;
+        vs_buf[1] = ss.str();
+        std::cout << "has been changed to \"" + vs_buf[1] + "\".\n";
+      }
+      eqtlinfo->_snp_name_map.insert(std::pair<std::string, int>(vs_buf[1], lineNum));
+      eqtlinfo->_esi_rs.push_back(vs_buf[1]);
+      eqtlinfo->_esi_gd.push_back(atoi(vs_buf[2].c_str()));
+      if (vs_buf[3] == "NA" || vs_buf[3] == "na") {
+        // printf("SNP BP is \'NA\' in row %d.\n", lineNum+1);
+        eqtlinfo->_esi_bp.push_back(-9);
+      } else {
+        eqtlinfo->_esi_bp.push_back(atoi(vs_buf[3].c_str()));
+      }
+
+      // if(vs_buf[4]=="NA" || vs_buf[4]=="na") printf("WARNING: allele1 is \"NA\" in row %d.\n", lineNum+1);
+      to_upper(vs_buf[4]);
+      eqtlinfo->_esi_allele1.push_back(vs_buf[4]);
+      // if(vs_buf[5]=="NA" || vs_buf[5]=="na") printf("WARNING: allele2 is \"NA\" in row %d.\n", lineNum+1);
+      to_upper(vs_buf[5]);
+      eqtlinfo->_esi_allele2.push_back(vs_buf[5]);
+      if (col_num == 7) {
+        if (vs_buf[6] == "NA" || vs_buf[6] == "na") {
+          if (!ptrnullfrq) {
+            // printf("WARNING: frequency is \"NA\" in one or more rows.\n");
+            ptrnullfrq = true;
+          }
+          eqtlinfo->_esi_freq.push_back(-9);
+        } else {
+          eqtlinfo->_esi_freq.push_back(atof(vs_buf[6].c_str()));
+        }
+      } else {
+        eqtlinfo->_esi_freq.push_back(-9);
+      }
+      eqtlinfo->_esi_include.push_back(lineNum);
+      lineNum++;
+    }
+  }
+  eqtlinfo->_snpNum = lineNum;
+  std::cout << eqtlinfo->_snpNum << " SNPs to be included from [" + esifile + "]." << std::endl;
+  esi.close();
+}
+void update_epifile(char* eqtlFileName, char* s_epiFileName) {
+  eqtlInfo eqtlinfo;
+  if (eqtlFileName == nullptr) {
+    printf("Error: please input the BESD file by the option --beqtl-summary.\n");
+    exit(EXIT_FAILURE);
+  }
+  if (s_epiFileName == nullptr) {
+    printf("Error: please input the probe information file by the option --update-epi.\n");
+    exit(EXIT_FAILURE);
+  }
+  std::string fname = std::string(eqtlFileName) + ".epi";
+  read_epi4u(&eqtlinfo, fname);
+  fname = std::string(eqtlFileName) + ".bak";
+  write_epi(fname, &eqtlinfo);
+
+  FILE* epifile = fopen(s_epiFileName, "r");
+  if (!(epifile)) {
+    printf("Open error %s\n", s_epiFileName);
+    exit(EXIT_FAILURE);
+  }
+  char Tbuf[MAX_LINE_SIZE];
+  std::unordered_map<std::string, int>::iterator iter;
+  std::vector<std::string> strlist;
+  std::uint32_t line_idx = 0;
+  int hit = 0;
+  while (fgets(Tbuf, MAX_LINE_SIZE, epifile)) {
+    split_string(Tbuf, strlist, ", \t\n");
+    if (strlist.size() > 6) {
+      // printf("WARNING: line %u has more than 6 items.\n", line_idx);
+    }
+    if (strlist.size() < 6) {
+      printf("ERROR: line %u has less than 6 items.\n", line_idx);
+      exit(EXIT_FAILURE);
+    }
+    iter = eqtlinfo._probe_name_map.find(strlist[1]);
+    if (iter != eqtlinfo._probe_name_map.end()) {
+      int probeidx = iter->second;
+      if (strlist[0] == "X" || strlist[0] == "x") eqtlinfo._epi_chr[probeidx] = 23;
+      else if (strlist[0] == "Y" || strlist[0] == "y") eqtlinfo._epi_chr[probeidx] = 24;
+      else if (atoi(strlist[0].c_str()) == 0) {
+        printf("ERROR: unrecongized chromomose found:\n");
+        printf("%s\n", Tbuf);
+        printf("ERROR: please use a different number to keep this probe:\n");
+        exit(EXIT_FAILURE);
+      } else if (atoi(strlist[0].c_str()) > 24) {
+        // printf("WARNING: abnormal chromomose found:\n");
+        // printf("%s\n",Tbuf);
+        eqtlinfo._epi_chr[probeidx] = atoi(strlist[0].c_str());
+      } else eqtlinfo._epi_chr[probeidx] = atoi(strlist[0].c_str());
+      if (strlist[3] == "NA" | strlist[3] == "na") {
+        printf("ERROR: probe BP is missing:\n");
+        printf("%s\n", Tbuf);
+        exit(EXIT_FAILURE);
+      }
+      eqtlinfo._epi_bp[probeidx] = atoi(strlist[3].c_str());
+      if (strlist[4] == "NA" | strlist[4] == "na") {
+        // printf("WARNING: Gene id is missing:\n");
+        // printf("%s\n",Tbuf);
+      }
+      eqtlinfo._epi_gene[probeidx] = strlist[4].c_str();
+      if (strlist[5] == "NA" | strlist[5] == "na") {
+        // printf("WARNING: Gene strand is missing:\n");
+        // printf("%s\n",Tbuf);
+        eqtlinfo._epi_orien[probeidx] = '*';
+      } else eqtlinfo._epi_orien[probeidx] = strlist[5][0];
+      hit++;
+    }
+
+    line_idx++;
+  }
+  fclose(epifile);
+  write_epi(std::string(eqtlFileName), &eqtlinfo);
+  printf("%d of %llu probes are updated.\n", hit, eqtlinfo._probNum);
+}
+void update_esifile(char* eqtlFileName, char* s_esiFileName) {
+  eqtlInfo eqtlinfo;
+  if (eqtlFileName == nullptr) {
+    printf("Error: please input the BESD file by the option --beqtl-summary.\n");
+    exit(EXIT_FAILURE);
+  }
+  if (s_esiFileName == nullptr) {
+    printf("Error: please input the probe information file by the option --update-epi.\n");
+    exit(EXIT_FAILURE);
+  }
+  std::string fname = std::string(eqtlFileName) + ".esi";
+  read_esi4u(&eqtlinfo, fname);
+  fname = std::string(eqtlFileName) + ".bak";
+  write_esi(fname, &eqtlinfo);
+
+  FILE* esifile = fopen(s_esiFileName, "r");
+  if (!(esifile)) {
+    printf("Open error %s\n", s_esiFileName);
+    exit(EXIT_FAILURE);
+  }
+  char Tbuf[MAX_LINE_SIZE];
+  // std::map<std::string, int>::iterator iter;
+  std::unordered_map<std::string, int>::iterator iter;
+  std::vector<std::string> strlist;
+  std::uint32_t line_idx = 0;
+  int hit = 0;
+  while (fgets(Tbuf, MAX_LINE_SIZE, esifile)) {
+    split_string(Tbuf, strlist, ", \t\n");
+    if (strlist.size() > 7) {
+      // printf("WARNING: line %u has more than 7 items.\n", line_idx);
+    }
+    if (strlist.size() < 6) {
+      printf("ERROR: line %u has less than 6 items.\n", line_idx);
+      exit(EXIT_FAILURE);
+    }
+    iter = eqtlinfo._snp_name_map.find(strlist[1]);
+    if (iter != eqtlinfo._snp_name_map.end()) {
+      int snpidx = iter->second;
+      if (strlist[0] == "X" || strlist[0] == "x") eqtlinfo._esi_chr[snpidx] = 23;
+      else if (strlist[0] == "Y" || strlist[0] == "y") eqtlinfo._esi_chr[snpidx] = 24;
+      else if (atoi(strlist[0].c_str()) == 0) {
+        printf("ERROR: unrecongized chromomose found:\n");
+        printf("%s\n", Tbuf);
+        printf("ERROR: please use a different number to keep this SNP:\n");
+        exit(EXIT_FAILURE);
+      } else if (atoi(strlist[0].c_str()) > 24) {
+        // printf("WARNING: abnormal chromomose found:\n");
+        // printf("%s\n",Tbuf);
+        eqtlinfo._esi_chr[snpidx] = atoi(strlist[0].c_str());
+      } else eqtlinfo._esi_chr[snpidx] = atoi(strlist[0].c_str());
+      if (strlist[3] == "NA" | strlist[3] == "na") {
+        printf("ERROR: SNP BP is missing:\n");
+        printf("%s\n", Tbuf);
+        exit(EXIT_FAILURE);
+      }
+      eqtlinfo._esi_bp[snpidx] = atoi(strlist[3].c_str());
+      if (strlist[4] == "NA" | strlist[4] == "na") {
+        // printf("WARNING: the effect allele is missing:\n");
+        // printf("%s\n",Tbuf);
+      }
+      eqtlinfo._esi_allele1[snpidx] = strlist[4].c_str();
+      if (strlist[5] == "NA" | strlist[5] == "na") {
+        // printf("WARNING: the other allele is missing:\n");
+        // printf("%s\n",Tbuf);
+      }
+      eqtlinfo._esi_allele2[snpidx] = strlist[5].c_str();
+      if (strlist.size() == 7) {
+        if (strlist[6] == "NA" || strlist[6] == "na") {
+          // printf("WARNING: frequency is \"NA\" in one or more rows.\n");
+        } else {
+          eqtlinfo._esi_freq[snpidx] = atof(strlist[6].c_str());
+        }
+      }
+      hit++;
+    }
+    line_idx++;
+  }
+  fclose(esifile);
+  write_esi(std::string(eqtlFileName), &eqtlinfo);
+  printf("%d of %llu SNPs are updated.\n", hit, eqtlinfo._snpNum);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+//                       SMR with shared GWAS and xQTL                       //
+///////////////////////////////////////////////////////////////////////////////
+void smr_multipleSNP_v2(char* outFileName, char* bFileName, char* bldFileName, char* gwasFileName,
+                        char* qtllistFileName, int qtl_index, double maf, char* indilstName, char* snplstName,
+                        char* problstName, bool bFlag, double p_hetero, double ld_top, int m_hetero, int opt_hetero,
+                        char* indilst2remove, char* snplst2exclde, char* problst2exclde, double p_smr, char* refSNP,
+                        bool heidioffFlag, double heidiskipthresh, int cis_itvl, char* genelistName, int chr,
+                        int prbchr, char* prbname, char* fromprbname, char* toprbname, int prbWind, int fromprbkb,
+                        int toprbkb, bool prbwindFlag, char* genename, int snpchr, char* snprs, char* fromsnprs,
+                        char* tosnprs, int snpWind, int fromsnpkb, int tosnpkb, bool snpwindFlag, bool cis_flag,
+                        char* setlstName, char* geneAnnoFileName, int expanWind, double ld_min, double threshpsmrest,
+                        bool sampleoverlap, double pmecs, int minCor, double ld_top_multi, double afthresh,
+                        double percenthresh, bool enableGwasComments) {
+  auto start_mem = get_memory_usage();
+
+  // flags check
+  if (gwasFileName == nullptr)
+    throw("Error: please input GWAS summary data for SMR analysis by the flag --gwas-summary.");
+  if (qtllistFileName == nullptr) throw("Error: please input eQTL list data for SMR analysis by the flag --eqtl-list.");
+  if (qtl_index == 0) throw("Error: please input eQTL list index for SMR analysis by the flag --eqtl-list-index.");
+  if (ld_min > ld_top) {
+    printf("ERROR: --ld-min %f is larger than --ld-top %f.\n", ld_min, ld_top);
+    exit(EXIT_FAILURE);
+  }
+
+  gwasData gdata;
+  MappedFile shared_besd_mapped;
+
+  // read GWAS
+  read_gwas_data(&gdata, gwasFileName, enableGwasComments);
+
+  std::string line;
+  std::string qtl_name, qtl_data, qtl_chr;
+  std::ifstream qtl_list_in(qtllistFileName);
+  int linenum = 1;
+  while (std::getline(qtl_list_in, line)) {
+    // `qtl_index` starts from 1.
+    if (qtl_index == linenum++) {
+      std::istringstream iss(line);
+      iss >> qtl_name >> qtl_data >> qtl_chr;
+      break;
+    }
+  }
+
+  spdlog::info("qtl_name: {}, qtl_data: {}, qtl_chr: {}", qtl_name, qtl_data, qtl_chr);
+
+  const bool chr_specific_qtl = qtl_chr == "TRUE";
+
+  if (!chr_specific_qtl) {
+    std::string besd_filename = qtl_data + ".besd";
+    shared_besd_mapped = mmap_file(besd_filename.c_str());
+  }
+
+  // With more threads more memory is required
+  // #pragma omp parallel for num_threads(2)
+  for (int i = 1; i <= 22; ++i) {
+    std::string qtl_basename = qtl_data;
+    MappedFile besd_mapped;
+    if (chr_specific_qtl) {
+      qtl_basename = qtl_data + std::to_string(i);
+      std::string besd_filename = qtl_basename + ".besd";
+      besd_mapped = mmap_file(besd_filename.c_str());
+    } else {
+      besd_mapped = shared_besd_mapped;
+    }
+
+    std::string bld_filename(bldFileName);
+    bld_filename += std::to_string(i);
+
+    std::string out_filename(outFileName);
+    out_filename += ("_" + qtl_name + "_chr" + std::to_string(i));
+
+    try {
+      smr_multipleSNP_for_each_chr(out_filename.c_str(), bFileName, bld_filename.c_str(), gdata, qtl_basename.c_str(),
+                                   besd_mapped, maf, indilstName, snplstName, problstName, bFlag, p_hetero, ld_top,
+                                   m_hetero, opt_hetero, indilst2remove, snplst2exclde, problst2exclde, p_smr, refSNP,
+                                   heidioffFlag, heidiskipthresh, cis_itvl, genelistName, chr, prbchr, prbname,
+                                   fromprbname, toprbname, prbWind, fromprbkb, toprbkb, prbwindFlag, genename, snpchr,
+                                   snprs, fromsnprs, tosnprs, snpWind, fromsnpkb, tosnpkb, snpwindFlag, cis_flag,
+                                   setlstName, geneAnnoFileName, expanWind, ld_min, threshpsmrest, sampleoverlap, pmecs,
+                                   minCor, ld_top_multi, afthresh, percenthresh, enableGwasComments);
+    } catch (const std::exception& e) {
+      std::cerr << "Error, exception: " << e.what() << std::endl;
+    } catch (const char* s) {
+      std::cerr << "Error, msg: " << s << std::endl;
+    } catch (...) {
+      std::cerr << "Unknown error" << std::endl;
+    }
+
+    if (chr_specific_qtl) {
+      besd_mapped.unmap();
+    }
+  }
+
+  spdlog::info("max memory used: {} bytes", get_memory_usage() - start_mem);
+}
+
+void smr_multipleSNP_for_each_chr(
+    const char* outFileName, char* bFileName, const char* bldFileName, gwasData gdata, const char* eqtlFileName,
+    MappedFile besd_mapped, double maf, char* indilstName, char* snplstName, char* problstName, bool bFlag,
+    double p_hetero, double ld_top, int m_hetero, int opt_hetero, char* indilst2remove, char* snplst2exclde,
+    char* problst2exclde, double p_smr, char* refSNP, bool heidioffFlag, double heidiskipthresh, int cis_itvl,
+    char* genelistName, int chr, int prbchr, char* prbname, char* fromprbname, char* toprbname, int prbWind,
+    int fromprbkb, int toprbkb, bool prbwindFlag, char* genename, int snpchr, char* snprs, char* fromsnprs,
+    char* tosnprs, int snpWind, int fromsnpkb, int tosnpkb, bool snpwindFlag, bool cis_flag, char* setlstName,
+    char* geneAnnoFileName, int expanWind, double ld_min, double threshpsmrest, bool sampleoverlap, double pmecs,
+    int minCor, double ld_top_multi, double afthresh, double percenthresh, bool enableGwasComments) {
+  double theta = 0;
+  setNbThreads(thread_num);
+
+  bInfo bdata;
+  ldInfo ldinfo;
+  FILE* bld = nullptr;
+  eqtlInfo esdata;
+  double threshold = chi_val(1, p_hetero);
+  // if(bFileName == nullptr ) throw("Error: please input Plink file for SMR analysis by the flag --bfile.");
+  if (eqtlFileName == nullptr)
+    throw("Error: please input eQTL summary data for SMR analysis by the flag --eqtl-summary.");
+  if (ld_min > ld_top) {
+    printf("ERROR: --ld-min %f is larger than --ld-top %f.\n", ld_min, ld_top);
+    exit(EXIT_FAILURE);
+  }
+
+  long int readEsiStart = time(nullptr);
+
+  if (snpchr != 0) {
+    read_esifile_by_chr(&esdata, std::string(eqtlFileName) + ".esi", snpchr);
+  } else {
+    read_esifile(&esdata, std::string(eqtlFileName) + ".esi");
+  }
+
+  long int readEsiEnd = time(nullptr);
+  long int readEsiUsed = readEsiEnd - readEsiStart;
+  std::cout << "read esi computation time:" << readEsiUsed << std::endl;
+
+  esi_man(&esdata, snplstName, chr, snpchr, snprs, fromsnprs, tosnprs, snpWind, fromsnpkb, tosnpkb, snpwindFlag, false,
+          cis_itvl, prbname);
+  if (snplst2exclde != nullptr) exclude_eqtl_snp(&esdata, snplst2exclde);
+
+  // long int esimanEnd = time(nullptr);
+  // long int esimanUsed = esimanEnd - readEsiEnd;
+  // std::cout << "esi man computation time:" << esimanUsed << std::endl;
+
+  // 记录当前chr，用于后面过滤probe
+  // long int curchr = 0;
+
+  PerfTimer perf_timer(__FUNCTION__);
+
+  if (bFileName) {
+    long int readBFileStart = time(nullptr);
+
+    read_famfile(&bdata, std::string(bFileName) + ".fam");
+    if (indilstName != nullptr) keep_indi(&bdata, indilstName);
+    if (indilst2remove != nullptr) remove_indi(&bdata, indilst2remove);
+
+    long int readFamEnd = time(nullptr);
+    long int readFamUsed = readFamEnd - readBFileStart;
+    std::cout << "read fam computation time:" << readFamUsed << std::endl;
+
+    read_bimfile(&bdata, std::string(bFileName) + ".bim");
+    if (snplstName != nullptr) extract_snp(&bdata, snplstName);
+    if (snplst2exclde != nullptr) exclude_snp(&bdata, snplst2exclde);
+
+    long int readBimEnd = time(nullptr);
+    long int readBimUsed = readBimEnd - readFamEnd;
+    std::cout << "read bim computation time:" << readBimUsed << std::endl;
+
+    allele_check(&bdata, &gdata, &esdata);
+
+    long int alleleCheckEnd = time(nullptr);
+    long int alleleCheckUsed = alleleCheckEnd - readBimEnd;
+    std::cout << "allele check computation time:" << alleleCheckUsed << std::endl;
+
+    read_bedfile(&bdata, std::string(bFileName) + ".bed");
+
+    long int readBedEnd = time(nullptr);
+    long int readBedUsed = readBedEnd - alleleCheckEnd;
+    std::cout << "read bed computation time:" << readBedUsed << std::endl;
+
+    if (bdata._mu.empty()) calcu_mu(&bdata);
+
+    long int calcumuEnd = time(nullptr);
+    long int calcumuUsed = calcumuEnd - readBedEnd;
+    std::cout << "calcumu computation time:" << calcumuUsed << std::endl;
+
+    if (maf > 0) {
+      filter_snp_maf(&bdata, maf);
+      update_geIndx(&bdata, &gdata, &esdata);
+    }
+    if (forcefrqck) {
+      double prop = freq_check(&bdata, &gdata, &esdata, afthresh, percenthresh);
+      if (prop > percenthresh) {
+        printf(
+            "ERROR: the analysis stopped because more than %0.2f%% of the SNPs were removed by the allele frequency "
+            "difference check. You can change the proportion threshold by the flag --diff-freq-prop.\n",
+            100 * percenthresh);
+        exit(EXIT_FAILURE);
+      }
+    }
+
+    // if (bdata._chr.size() > 0 ) {
+    //     curchr = bdata._chr[0];
+    // }
+
+    long int readBFileEnd = time(nullptr);
+    long int bFileTimeUsed = readBFileEnd - readBFileStart;
+    std::cout << "read bfile computation time:" << bFileTimeUsed << std::endl;
+
+  } else {
+    // Read "<inputname>.esi" and "<inputname>.bld"
+
+    // long int readBldStart = time(nullptr);
+
+    char inputname[FNAMESIZE];
+    memcpy(inputname, bldFileName, strlen(bldFileName) + 1);
+    char* suffix = inputname + strlen(bldFileName);
+    memcpy(suffix, ".esi", 5);
+    read_ld_esifile(&ldinfo, inputname);
+    perf_timer.elapsed("read ld esifile");
+    ld_esi_man(&ldinfo, snplstName, snplst2exclde, chr, snprs, fromsnprs, tosnprs, snpWind, false, fromsnpkb, tosnpkb,
+               nullptr);
+    if (ldinfo._esi_include.size() == 0) {
+      printf("Error: no SNP included.\n");
+      exit(EXIT_FAILURE);
+    }
+    allele_check(&ldinfo, &gdata, &esdata, maf, afthresh, percenthresh);
+    perf_timer.elapsed("allele check");
+
+    // std::cout << "after allele_check, ldinfo status:" << std::endl;
+    // std::cout << "ldinfo->_esi_include.size(): " << ldinfo._esi_include.size() << std::endl;
+    // std::cout << "ldinfo->_esi_rs.size(): " << ldinfo._esi_rs.size() << std::endl;
+    // std::cout << "ldinfo->_esi_freq.size(): " << ldinfo._esi_freq.size() << std::endl;
+    // std::cout << "ldinfo->_esi_rs[0]: " << ldinfo._esi_rs[0] << std::endl;
+    // std::cout << "ldinfo->_esi_freq[0]: " << ldinfo._esi_freq[0] << std::endl;
+
+    memcpy(suffix, ".bld", 5);
+    std::vector<int> headers;
+    headers.resize(RESERVEDUNITS);
+    bld = fopen(inputname, "rb");
+    if (bld == nullptr) {
+      printf("Error: can't open file %s.\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+    if (fread(&headers[0], sizeof(int), RESERVEDUNITS, bld) < 1) {
+      printf("ERROR: File %s read failed!\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+    int indicator = headers[0];
+    if (indicator == 0) printf("\nReading ld r from binary file %s...\n", inputname);
+    else printf("\nReading ld r-squared from binary file %s...\n", inputname);
+    std::uint64_t valnum = readuint64(bld), colNum = ldinfo._snpNum + 1;
+    std::uint64_t cur_pos = ftell(bld);
+
+    fseek(bld, 0L, SEEK_END);
+    std::uint64_t size_file = ftell(bld);
+
+    fseek(bld, cur_pos, SEEK_SET);
+    std::uint64_t expected_file_size =
+        RESERVEDUNITS * sizeof(int) + sizeof(std::uint64_t) + colNum * sizeof(std::uint64_t) + valnum * sizeof(float);
+    if (size_file != expected_file_size) {
+      printf("ERROR: File %s is broken!\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+    ldinfo._cols.resize(colNum);
+    if (fread(&ldinfo._cols[0], sizeof(std::uint64_t), colNum, bld) < 1) {
+      printf("ERROR: File %s read failed!\n", inputname);
+      exit(EXIT_FAILURE);
+    }
+  }
+
+  update_gwas(&gdata);
+
+  /*
+  //print bdata
+  std::cout << "bdata top 20 items" << std::endl;
+  for (int i=0;i<20;i++) {
+      std::cout << bdata._chr[i] << " " << bdata._snp_name[i] << " " << bdata._genet_dst[i] << " " << bdata._bp[i] << "
+  " << bdata._allele1[i] << std::endl;
+  }
+
+  std::cout << "gdata.snpName.size:" << gdata.snpName.size() << std::endl;
+  std::cout << "gdata.snpBp.size:" << gdata.snpBp.size() << std::endl;
+
+
+  //print gwas data
+  std::cout << "gdata top 20 items" << std::endl;
+  for (int i=0;i<20;i++) {
+      //std::cout << gdata.snpName[i] << " " << gdata.snpBp[i] << " " << gdata.allele_1[i] << " " << gdata.freq[i] << "
+  " << gdata.pvalue[i] << std::endl; std::cout << gdata.snpName[i] << std::endl;
+      //std::cout << gdata.snpBp[i] << std::endl;
+      std::cout << gdata.allele_1[i] << std::endl;
+      std::cout << gdata.freq[i] << std::endl;
+      std::cout << gdata.pvalue[i] << std::endl;
+  }
+  */
+
+  long int readeQTLStart = time(nullptr);
+
+  std::cout << "Reading eQTL summary data..." << std::endl;
+  read_epifile(&esdata, std::string(eqtlFileName) + ".epi");
+
+  perf_timer.elapsed("read epi file");
+
+  // prbchr = curchr;
+
+  // std::cout << "after read_epifile function.." << std::endl;
+  epi_man(&esdata, problstName, genelistName, chr, prbchr, prbname, fromprbname, toprbname, prbWind, fromprbkb, toprbkb,
+          prbwindFlag, genename);
+
+  if (problst2exclde != nullptr) exclude_prob(&esdata, problst2exclde);
+  // read_besdfile(&esdata, std::string(eqtlFileName)+".besd");
+  read_besdfile_mmap(&esdata, besd_mapped);
+
+  perf_timer.elapsed("read besd file");
+
+  // std::cout << "after read_besdfile function.." << std::endl;
+  if (esdata._rowid.empty() && esdata._bxz.empty()) {
+    printf("No data included from %s in the analysis.\n", eqtlFileName);
+    exit(ERROR_EQTL_NO_DATA);
+  }
+
+  long int readeQTLEnd = time(nullptr);
+  long int readeQTLUsed = readeQTLEnd - readeQTLStart;
+
+  std::cout << "read eQTL computation time:" << readeQTLUsed << std::endl;
+
+  /*
+  //print esdata
+  std::cout << "esdata top 20 items" << std::endl;
+  std::cout << "esdata._epi_prbID.size: " <<  esdata._epi_prbID.size() << std::endl;
+  for (int i=0;i<20;i++) {
+      //esi
+      std::cout << esdata._esi_chr[i] << " " << esdata._esi_rs[i] << " " << esdata._esi_gd[i] << " " <<
+  esdata._esi_bp[i]<< std::endl; std::cout << esdata._esi_allele1[i] << " " << esdata._esi_allele2[i] << " " <<
+  esdata._esi_freq[i] << std::endl ;
+      //epi
+      //std::cout << esdata._epi_chr[i] << " " << esdata._epi_prbID[i] << " " << esdata._epi_gd[i] << " " <<
+  esdata._epi_bp[i]<< std::endl;
+  }
+
+
+  //return;
+
+  */
+
+  /**/
+  // std::vector<SMRRLT> smrrlts;
+  // ssmr_heidi_func(smrrlts,  outFileName, &bdata,&gdata,&esdata,  cis_itvl,  heidioffFlag, refSNP,p_hetero,ld_top,
+  // m_hetero , p_smr, threshpsmrest, ld_min,opt_hetero,expanWind,sampleoverlap,pmecs, minCor,ld_top_multi);
+  /**/
+
+  std::vector<std::string> set_name;
+  std::vector<std::vector<std::string>> snpset;
+  std::vector<int> gene_chr, gene_bp1, gene_bp2;
+  if (setlstName != nullptr) sbat_read_snpset(&bdata, setlstName, set_name, gene_chr, gene_bp1, gene_bp2, snpset);
+  else if (geneAnnoFileName != nullptr) read_geneAnno(geneAnnoFileName, set_name, gene_chr, gene_bp1, gene_bp2);
+
+  unsigned int probNum = esdata._probNum;
+
+  std::cout << std::endl << "Performing multi-SNP based SMR analysis..... " << std::endl;
+  float progr0 = 0.0, progr1;
+  progress_print(progr0);
+
+  cis_itvl = cis_itvl * 1000;
+  if (expanWind != -9) {
+    expanWind = expanWind * 1000;
+    if (expanWind > cis_itvl) {
+      cis_itvl = expanWind;
+      printf("Cis-region window size is extended to %dKb.\n", cis_itvl);
+    }
+  }
+
+  std::string setlstfile = std::string(outFileName) + ".snps4msmr.list";
+  FILE* setlst = nullptr;
+  setlst = fopen(setlstfile.c_str(), "w");
+  if (!(setlst)) {
+    printf("Open error %s\n", setlstfile.c_str());
+    exit(1);
+  }
+
+  std::string genelstfile = std::string(outFileName) + ".prbregion4msmr.list";
+  FILE* glst = nullptr;
+  glst = fopen(genelstfile.c_str(), "w");
+  if (!(glst)) {
+    printf("Open error %s\n", genelstfile.c_str());
+    exit(1);
+  }
+
+  std::string smrfile = std::string(outFileName) + ".msmr";
+  FILE* smr = nullptr;
+  smr = fopen(smrfile.c_str(), "w");
+  if (!(smr)) {
+    printf("Open error %s\n", smrfile.c_str());
+    exit(1);
+  }
+
+  // std::string
+  // outstr="probeID\tProbeChr\tGene\tProbe_bp\ttopSNP\ttopSNP_chr\ttopSNP_bp\tA1\tA2\tFreq\tb_GWAS\tse_GWAS\tp_GWAS\tp_GWAS_multi\tb_eQTL\tse_eQTL\tp_eQTL\tp_eQTL_multi\tb_SMR\tse_SMR\tp_SMR\tnsnp_msmr\tp_SMR_multi\tp_HET\tnsnp_heidi\n";
+
+  std::string outstr =
+      "probeID\tProbeChr\tGene\tProbe_bp\ttopSNP\ttopSNP_chr\ttopSNP_bp\tA1\tA2\tFreq\tb_GWAS\tse_GWAS\tp_GWAS\tb_"
+      "eQTL\tse_eQTL\tp_eQTL\tb_SMR\tse_SMR\tp_SMR\tp_SMR_multi\tp_HEIDI\tnsnp_HEIDI\n";
+  if (fputs_checked(outstr.c_str(), smr)) {
+    printf("ERROR: in writing file %s .\n", smrfile.c_str());
+    exit(EXIT_FAILURE);
+  }
+  long write_count = 0;
+  std::unordered_map<std::string, int>::iterator iter;
+  SMRWK smrwk;
+
+  long int calSMRStart = time(nullptr);
+
+  if (!set_name.empty()) {
+    // gene list based or set list based
+    for (int ii = 0; ii < set_name.size(); ii++) {
+      progr1 = 1.0 * ii / set_name.size();
+      if (progr1 - progr0 - 0.05 > 1e-6 || ii + 1 == set_name.size()) {
+        if (ii + 1 == probNum) progr1 = 1.0;
+        progress_print(progr1);
+        progr0 = progr1;
+      }
+
+      int probebp = -9;
+      int probechr = gene_chr[ii];
+      std::string probename = set_name[ii];
+      std::string probegene = "";
+
+      printf("\nInitiating the workspace of probe %s for multi-SNP SMR analysis....\n", set_name[ii].c_str());
+      init_smr_wk(&smrwk);
+      iter = esdata._probe_name_map.find(set_name[ii]);
+      if (iter == esdata._probe_name_map.end()) {
+        printf("%s is not found in BESD file.\n", set_name[ii].c_str());
+        continue;
+      } else {
+        smrwk.cur_prbidx = iter->second;
+        if (gene_chr[ii] != esdata._epi_chr[iter->second]) {
+          printf("Error: Inconsistency of probe chromosome of probe %s in the BESD file and the set file.\n",
+                 set_name[ii].c_str());
+          printf("Currently this software only supports multi-SNP SMR analysis for the cis-region.\n");
+          exit(EXIT_FAILURE);
+        } else {
+          smrwk.cur_chr = gene_chr[ii];
+          probebp = esdata._epi_bp[iter->second];
+          probegene = esdata._epi_gene[iter->second];
+        }
+      }
+
+      int lowerbp = gene_bp1[ii];
+      int upperbp = gene_bp2[ii];
+      long maxid;
+      if (bFileName) {
+        maxid = fill_smr_wk(&bdata, &gdata, &esdata, &smrwk, refSNP, lowerbp, upperbp, heidioffFlag);
+      } else {
+        maxid = fill_smr_wk(&ldinfo, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+      }
+
+      if (refSNP != nullptr && maxid == -9) continue;  // heidi SNP is not in selected SNPs
+      if (smrwk.bxz.size() == 0) continue;
+
+      std::vector<std::uint32_t> slctId;
+      std::vector<int> slct_bpsnp, slct_snpchr;
+      std::vector<double> slct_bxz, slct_sexz, slct_byz, slct_seyz, slct_zsxz, slct_zxz, slct_pyz,
+          slct_freq;  // slct_zsxz,slct_zxz would be removed one of them
+      std::vector<std::string> slct_snpName, slct_a1, slct_a2;
+      long slct_maxid;
+      if (snpset.size() == 0) {
+        // gene list
+        slctId.swap(smrwk.curId);
+        slct_bxz.swap(smrwk.bxz);
+        slct_sexz.swap(smrwk.sexz);
+        slct_byz.swap(smrwk.byz);
+        slct_seyz.swap(smrwk.seyz);
+        slct_snpName.swap(smrwk.rs);
+        slct_bpsnp.swap(smrwk.bpsnp);
+        slct_snpchr.swap(smrwk.snpchrom);
+        slct_a1.swap(smrwk.allele1);
+        slct_a2.swap(smrwk.allele2);
+        slct_freq.swap(smrwk.freq);
+        slct_zxz.swap(smrwk.zxz);
+        slct_pyz.swap(smrwk.pyz);
+
+      } else {
+        // set list
+        std::vector<int> matchidx;
+        match_only(snpset[ii], smrwk.rs, matchidx);
+        if (refSNP != nullptr && std::find(matchidx.begin(), matchidx.end(), maxid) == matchidx.end()) continue;
+
+        for (int j = 0; j < matchidx.size(); j++) {
+          slctId.push_back(smrwk.curId[matchidx[j]]);
+          slct_bxz.push_back(smrwk.bxz[matchidx[j]]);
+          slct_sexz.push_back(smrwk.sexz[matchidx[j]]);
+          slct_byz.push_back(smrwk.byz[matchidx[j]]);
+          slct_seyz.push_back(smrwk.seyz[matchidx[j]]);
+          slct_snpName.push_back(smrwk.rs[matchidx[j]]);
+          slct_pyz.push_back(smrwk.pyz[matchidx[j]]);
+          slct_zxz.push_back(smrwk.zxz[matchidx[j]]);
+          slct_bpsnp.push_back(smrwk.bpsnp[matchidx[j]]);
+          slct_snpchr.push_back(smrwk.snpchrom[matchidx[j]]);
+          slct_a1.push_back(smrwk.allele1[matchidx[j]]);
+          slct_a2.push_back(smrwk.allele2[matchidx[j]]);
+          slct_freq.push_back(smrwk.freq[matchidx[j]]);
+        }
+      }
+
+      Map<VectorXd> ei_bxz(&slct_bxz[0], slct_bxz.size());
+      Map<VectorXd> ei_sexz(&slct_sexz[0], slct_sexz.size());
+      VectorXd zsxz;
+      zsxz = ei_bxz.array() / ei_sexz.array();
+      if (refSNP == nullptr) maxid = max_abs_id(zsxz);
+      std::string topsnpname = slct_snpName[maxid];
+      slct_maxid = maxid;
+      for (int j = 0; j < slct_bxz.size(); j++) slct_zsxz.push_back(zsxz(j));
+
+      int out_raw_id = slctId[slct_maxid];
+      double bxz_max = slct_bxz[slct_maxid];
+      double sexz_max = slct_sexz[slct_maxid];
+      double byz_max = slct_byz[slct_maxid];
+      double seyz_max = slct_seyz[slct_maxid];
+      double bxy_max = byz_max / bxz_max;
+      double sexy_max = sqrt((seyz_max * seyz_max * bxz_max * bxz_max + sexz_max * sexz_max * byz_max * byz_max) /
+                             (bxz_max * bxz_max * bxz_max * bxz_max));
+      double chisqxy = bxy_max * bxy_max / (sexy_max * sexy_max);
+      double zsxz_max = bxz_max / sexz_max;
+      double zsyz_max = byz_max / seyz_max;
+      double pxz_max = pchisq(zsxz_max * zsxz_max, 1);
+      double pyz_max = pchisq(zsyz_max * zsyz_max, 1);
+      double pxy_max = pchisq(chisqxy, 1);
+
+      double set_pval_smr = -9;
+      double set_pval_gwas = -9;
+      double set_pval_eqtl = -9;
+      std::vector<std::string> snp4msmr;
+      int snp_count = smr_setbased_test(&bdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr, ld_top_multi,
+                                        set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+      if (snp_count == -9) continue;
+
+      // output snp set list of MSMR test
+      std::string setstr = probename + '\n';
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (int j = 0; j < snp4msmr.size(); j++) {
+        setstr = snp4msmr[j] + '\n';
+        if (fputs_checked(setstr.c_str(), setlst)) {
+          printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+          exit(EXIT_FAILURE);
+        }
+      }
+      setstr = "end\n";
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // end of output
+
+      // step6: HEIDI test
+
+      long nsnp = -9;
+      double pdev = -9;
+      // if(!heidioffFlag)  pdev= heidi_test(&bdata,slct_zsxz,slctId, slct_maxid, ld_top,  threshold,  m_hetero,
+      // slct_byz, slct_seyz,slct_bxz,slct_sexz, nsnp );
+      smrwk.curId.swap(slctId);
+      smrwk.bxz.swap(slct_bxz);
+      smrwk.sexz.swap(slct_sexz);
+      smrwk.byz.swap(slct_byz);
+      smrwk.seyz.swap(slct_seyz);
+      smrwk.rs.swap(slct_snpName);
+      smrwk.allele1.swap(slct_a1);
+      smrwk.allele2.swap(slct_a2);
+      smrwk.pyz.swap(slct_pyz);
+      smrwk.zxz.swap(slct_zxz);
+      smrwk.bpsnp.swap(slct_bpsnp);
+      smrwk.snpchrom.swap(slct_snpchr);
+      smrwk.freq.swap(slct_freq);
+
+      // std::cout << "pxy_max: " << pxy_max << std::endl;
+      // std::cout << "heidiskipthresh:" << heidiskipthresh << std::endl;
+
+      if (!heidioffFlag && pxy_max < heidiskipthresh) {
+        printf("Conducting HEIDI test...\n");
+        pdev =
+            heidi_test_new(&bdata, &smrwk, ld_top, threshold, m_hetero, nsnp, ld_min, opt_hetero, sampleoverlap, theta);
+      } else {
+        printf("skip HEIDI test for probe %s\n", probename.c_str());
+      }
+
+      outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname + '\t' +
+               atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+               esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+               atos(bdata._mu[bdata._include[out_raw_id]] / 2) + '\t';
+      // outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t' + dtos(set_pval_gwas) + '\t';
+      // outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t' + dtos(set_pval_eqtl) + '\t';
+      // outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + atos(snp_count) + '\t' +
+      // dtos(set_pval_smr) + '\t' + (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp+1) : "NA") + '\n';
+      outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t';
+      outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t';
+      outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + dtos(set_pval_smr) + '\t' +
+                (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp + 1) : "NA") + '\n';
+      if (fputs_checked(outstr.c_str(), smr)) {
+        printf("ERROR: in writing file %s .\n", smrfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      write_count++;
+    }
+  } else {
+    std::cout << "before probeNum, esdata.esi_include.size(): " << esdata._esi_include.size() << std::endl;
+    // top-SNP (/ ref-SNP) based
+    for (int i = 0; i < probNum; i++) {
+      // long int ciseQTLStart = time(nullptr);
+
+      progr1 = 1.0 * i / probNum;
+      if (progr1 - progr0 - 0.05 > 1e-6 || i + 1 == probNum) {
+        if (i + 1 == probNum) progr1 = 1.0;
+        progress_print(progr1);
+        progr0 = progr1;
+      }
+
+      int probebp = esdata._epi_bp[i];
+      int probechr = esdata._epi_chr[i];
+
+      std::string probename = esdata._epi_prbID[i];
+      std::string probegene = esdata._epi_gene[i];
+
+      // if(probename == "ENSG00000211934.3") {
+      //     std::cout << "current probe name is ENSG00000211934.3" << std::endl;
+      // }
+
+      /*if (probechr != curchr) {
+          //printf("WARNING: skip probe %s , expect chr %d,  but the chr of probe is %d.\n", probename.c_str(), curchr,
+      probechr); continue;
+      }*/
+
+      init_smr_wk(&smrwk);
+      smrwk.cur_prbidx = i;
+      // step1: get cis-eQTLs
+      // printf("\nInitiating the workspace of probe %s for multi-SNP SMR analysis....\n",probename.c_str());
+      // long maxid =fill_smr_wk(&bdata, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+
+      long maxid;
+      if (bFileName) {
+        maxid = fill_smr_wk(&bdata, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+      } else {
+        // std::cout << "before fill_smr_wk, ldinfo status:" << std::endl;
+        // std::cout << "ldinfo->_esi_include.size(): " << ldinfo._esi_include.size() << std::endl;
+        // std::cout << "ldinfo->_esi_rs.size(): " << ldinfo._esi_rs.size() << std::endl;
+        // std::cout << "ldinfo->_esi_freq.size(): " << ldinfo._esi_freq.size() << std::endl;
+        // std::cout << "ldinfo->_esi_rs[0]: " << ldinfo._esi_rs[0] << std::endl;
+        // std::cout << "ldinfo->_esi_freq[0]: " << ldinfo._esi_freq[0] << std::endl;
+        maxid = fill_smr_wk(&ldinfo, &gdata, &esdata, &smrwk, refSNP, cis_itvl, heidioffFlag);
+      }
+
+      // long int ciseQTLEnd = time(nullptr);
+      // long int ciseQTLUsed = ciseQTLEnd - ciseQTLStart;
+
+      // std::cout << "probename: " << probename << "  cis-eQTL computation time:" << ciseQTLUsed << std::endl;
+
+      // 打印curId
+      // std::cout << "curId: " << smrwk.curId.size() << std::endl;
+
+      if (refSNP != nullptr && maxid == -9) {
+        printf("WARNING: can't find target SNP %s for probe %s.\n", refSNP, probename.c_str());
+        continue;
+      }  // ref heidi SNP is not in selected SNPs
+      if (smrwk.bxz.size() == 0) {
+        // printf("WARNING: no SNP fetched for probe %s.\n", probename.c_str());
+        continue;
+      }
+      // printf("%ld SNPs are included from the cis-region of the probe %s.\n",smrwk.bxz.size(),probename.c_str());
+      // now if you sepcify reference SNP, maxid point to this SNP, otherwise maxid is -9
+
+      // long int topSNPStart = time(nullptr);
+
+      // step2: get top-SNP
+      // printf("Checking the top-SNP in the region....\n");
+      Map<VectorXd> ei_bxz(&smrwk.bxz[0], smrwk.bxz.size());
+      Map<VectorXd> ei_sexz(&smrwk.sexz[0], smrwk.sexz.size());
+      VectorXd zsxz;
+      zsxz = ei_bxz.array() / ei_sexz.array();
+      if (refSNP == nullptr)
+        maxid = max_abs_id(zsxz);  // now maxid point to the sig eQTL SNP or ref SNP in the new datastruct(not the raw).
+      double pxz_val = pchisq(zsxz[maxid] * zsxz[maxid], 1);
+      // double computing, consistency should be checked
+      for (int tid = 0; tid < zsxz.size(); tid++) {
+        if (fabs(zsxz(tid) - smrwk.zxz[tid]) > 1e-3) {
+          printf("ERROR: zxz not consistent %f vs %f. please report this.\n", zsxz(tid), smrwk.zxz[tid]);
+          exit(EXIT_FAILURE);
+        }
+      }
+      std::string topsnpname = smrwk.rs[maxid];
+      // printf("The top SNP of probe %s is %s with p-value %e.\n", probename.c_str(), topsnpname.c_str(),pxz_val);
+      if (refSNP == nullptr && pxz_val > p_smr) {
+        // printf("WARNING: no SNP passed the p-value threshold %e for Multiple-SNP SMR analysis for probe %s.\n",
+        // p_smr, probename.c_str());
+        continue;
+      } else {
+        // printf("Conducting multi-SNP SMR and HEIDI test for probe %s...\n", probename.c_str());
+      }
+      // std::cout<<maxid<<":"<<topsnpname<<":"<<esdata._esi_rs[smrwk.curId[maxid]]<<":"<<bdata._snp_name[bdata._include[smrwk.curId[maxid]]]<<":"<<gdata.snpName[smrwk.curId[maxid]]<<std::endl;
+
+      // long int topSNPEnd = time(nullptr);
+      // long int topSNPUsed = topSNPEnd - topSNPStart;
+
+      // std::cout << "probename: " << probename << "  top snp computation time:" << topSNPUsed << std::endl;
+
+      // std::cout << "expandWind value: " << expanWind << std::endl;
+      // std::cout << "maxid: " << maxid << std::endl;
+
+      // step3: extract SNPs around the --set-wind around sig (or ref) SNP
+      // if(expanWind!=-9) printf("Extracting SNPs in a specified window around top-SNP/ref-SNP....\n");
+      // else printf("Extracting SNPs in the cis-region....\n");
+      std::vector<std::uint32_t> slctId;
+      std::vector<int> slct_bpsnp, slct_snpchr;
+      std::vector<double> slct_bxz, slct_sexz, slct_byz, slct_seyz, slct_zsxz, slct_zxz, slct_pyz,
+          slct_freq;  // slct_zsxz,slct_zxz would be removed one of them
+      std::vector<std::string> slct_snpName, slct_a1, slct_a2;
+      long slct_maxid = -9;
+      if (expanWind != -9) {
+        for (int j = 0; j < zsxz.size(); j++) {
+          int maxid_bp = smrwk.bpsnp[maxid];
+          int tmplower = maxid_bp - expanWind > 0 ? maxid_bp - expanWind : 0;
+          int tmpupper = maxid_bp + expanWind;
+          if (smrwk.bpsnp[j] >= tmplower && smrwk.bpsnp[j] <= tmpupper) {
+            slctId.push_back(smrwk.curId[j]);  // for get X
+            slct_bxz.push_back(smrwk.bxz[j]);
+            slct_sexz.push_back(smrwk.sexz[j]);
+            slct_byz.push_back(smrwk.byz[j]);
+            slct_seyz.push_back(smrwk.seyz[j]);
+            slct_zsxz.push_back(zsxz(j));
+            slct_snpName.push_back(smrwk.rs[j]);
+            if (j == maxid) slct_maxid = slctId.size() - 1;
+            slct_zxz.push_back(smrwk.zxz[j]);
+            slct_pyz.push_back(smrwk.pyz[j]);
+            slct_bpsnp.push_back(smrwk.bpsnp[j]);
+            slct_snpchr.push_back(smrwk.snpchrom[j]);
+            slct_a1.push_back(smrwk.allele1[j]);
+            slct_a2.push_back(smrwk.allele2[j]);
+            slct_freq.push_back(smrwk.freq[j]);
+          }
+        }
+      } else {
+        slctId.swap(smrwk.curId);
+        slct_bxz.swap(smrwk.bxz);
+        slct_sexz.swap(smrwk.sexz);
+        slct_byz.swap(smrwk.byz);
+        slct_seyz.swap(smrwk.seyz);
+        slct_snpName.swap(smrwk.rs);
+        slct_maxid = maxid;
+        for (int j = 0; j < slct_bxz.size(); j++) slct_zsxz.push_back(zsxz(j));
+        slct_zxz.swap(smrwk.zxz);
+        slct_pyz.swap(smrwk.pyz);
+        slct_bpsnp.swap(smrwk.bpsnp);
+        slct_snpchr.swap(smrwk.snpchrom);
+        slct_a1.swap(smrwk.allele1);
+        slct_a2.swap(smrwk.allele2);
+        slct_freq.swap(smrwk.freq);
+      }
+
+      int out_raw_id = slctId[slct_maxid];
+      double bxz_max = slct_bxz[slct_maxid];
+      double sexz_max = slct_sexz[slct_maxid];
+      double byz_max = slct_byz[slct_maxid];
+      double seyz_max = slct_seyz[slct_maxid];
+      double bxy_max = byz_max / bxz_max;
+      double sexy_max = sqrt((seyz_max * seyz_max * bxz_max * bxz_max + sexz_max * sexz_max * byz_max * byz_max) /
+                             (bxz_max * bxz_max * bxz_max * bxz_max));
+      double chisqxy = bxy_max * bxy_max / (sexy_max * sexy_max);
+      double zsxz_max = bxz_max / sexz_max;
+      double zsyz_max = byz_max / seyz_max;
+      double pxz_max = pchisq(zsxz_max * zsxz_max, 1);
+      double pyz_max = pchisq(zsyz_max * zsyz_max, 1);
+      double pxy_max = pchisq(chisqxy, 1);
+      // std::cout<<slct_maxid<<":"<<slct_snpName[slct_maxid]<<std::endl;
+      // printf("%ld SNPs are included into SMR and HEIDI test.\n",slctId.size());
+
+      double set_pval_smr = -9;
+      double set_pval_gwas = -9;
+      double set_pval_eqtl = -9;
+      std::vector<std::string> snp4msmr;
+
+      int snp_count;
+
+      // long int smrMultiStart = time(nullptr);
+
+      if (bFileName) {
+        snp_count = smr_setbased_test(&bdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr, ld_top_multi,
+                                      set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+      } else {
+        snp_count = smr_setbased_test(&ldinfo, bld, &esdata, slctId, slct_bxz, slct_sexz, slct_byz, slct_seyz, p_smr,
+                                      ld_top_multi, set_pval_smr, set_pval_gwas, set_pval_eqtl, snp4msmr);
+      }
+
+      // long int smrMultiEnd = time(nullptr);
+      // long int smrMultiUsed = smrMultiEnd - smrMultiStart;
+
+      // std::cout << "probename: " << probename << "  smr multi computation time:" << smrMultiUsed << std::endl;
+
+      if (snp_count == -9) continue;
+      // output snp set list
+      std::string setstr = probename + '\n';
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (int j = 0; j < snp4msmr.size(); j++) {
+        setstr = snp4msmr[j] + '\n';
+        if (fputs_checked(setstr.c_str(), setlst)) {
+          printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+          exit(EXIT_FAILURE);
+        }
+      }
+      setstr = "end\n";
+      if (fputs_checked(setstr.c_str(), setlst)) {
+        printf("ERROR: in writing file %s .\n", setlstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // end of output
+
+      // output gene list
+      int Lbp = *std::min_element(slct_bpsnp.begin(), slct_bpsnp.end());
+      int Rbp = *std::max_element(slct_bpsnp.begin(), slct_bpsnp.end());
+      std::string gstr = atos(probechr) + "\t" + atos(Lbp) + "\t" + atos(Rbp) + "\t" + probename + "\n";
+      if (fputs_checked(gstr.c_str(), glst)) {
+        printf("ERROR: in writing file %s .\n", genelstfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // end of output
+
+      // long int heidiStart = time(nullptr);
+
+      // step6: HEIDI test
+      long nsnp = -9;
+      double pdev = -9;
+      smrwk.curId.swap(slctId);
+      smrwk.bxz.swap(slct_bxz);
+      smrwk.sexz.swap(slct_sexz);
+      smrwk.byz.swap(slct_byz);
+      smrwk.seyz.swap(slct_seyz);
+      smrwk.rs.swap(slct_snpName);
+      smrwk.zxz.swap(slct_zsxz);
+      smrwk.allele1.swap(slct_a1);
+      smrwk.allele2.swap(slct_a2);
+      smrwk.pyz.swap(slct_pyz);
+      smrwk.bpsnp.swap(slct_bpsnp);
+      smrwk.snpchrom.swap(slct_snpchr);
+      smrwk.freq.swap(slct_freq);
+
+      // std::cout << "pxy_max: " << pxy_max << std::endl;
+      // std::cout << "heidiskipthresh:" << heidiskipthresh << std::endl;
+
+      if (!heidioffFlag && pxy_max < heidiskipthresh) {
+        // printf("Conducting HEIDI test...\n");
+        if (bFileName) {
+          pdev = heidi_test_new(&bdata, &smrwk, ld_top, threshold, m_hetero, nsnp, ld_min, opt_hetero, sampleoverlap,
+                                theta);
+        } else {
+          // pdev=heidi_test_ref_new(&ldinfo,bld,&smrwk, ld_top,  threshold,  m_hetero, nsnp,(int)maxid,
+          // ld_min,opt_hetero,sampleoverlap, theta);
+          pdev = heidi_test_new(&ldinfo, bld, &smrwk, ld_top, threshold, m_hetero, nsnp, ld_min, opt_hetero,
+                                sampleoverlap, theta);
+        }
+
+        // printf("HEIDI test complete.\n");
+      } else {
+        printf("skip HEIDI test for probe %s\n", probename.c_str());
+      }
+
+      // long int heidiEnd = time(nullptr);
+      // long int heidiUsed = heidiEnd - heidiStart;
+
+      // std::cout << "probename: " << probename << "  heidi computation time:" << heidiUsed << std::endl;
+
+      if (bFileName) {
+        outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname +
+                 '\t' + atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+                 esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+                 atos(bdata._mu[bdata._include[out_raw_id]] / 2) + '\t';
+      } else {
+        // outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname +
+        // '\t' + atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+        // esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+        // atos(bdata._mu[bdata._include[out_raw_id]] / 2) + '\t';
+        outstr = probename + '\t' + atos(probechr) + '\t' + probegene + '\t' + atos(probebp) + '\t' + topsnpname +
+                 '\t' + atos(esdata._esi_chr[out_raw_id]) + '\t' + atos(esdata._esi_bp[out_raw_id]) + '\t' +
+                 esdata._esi_allele1[out_raw_id] + '\t' + esdata._esi_allele2[out_raw_id] + '\t' +
+                 atos(smrwk.freq[slct_maxid]) + '\t';
+      }
+
+      // outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t' + dtos(set_pval_gwas) + '\t';
+      // outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t' + dtos(set_pval_eqtl) + '\t';
+      // outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + atos(snp_count) + '\t' +
+      // dtos(set_pval_smr) + '\t' + (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp+1) : "NA") + '\n';
+      outstr += atos(byz_max) + '\t' + atos(seyz_max) + '\t' + dtos(pyz_max) + '\t';
+      outstr += atos(bxz_max) + '\t' + atos(sexz_max) + '\t' + dtos(pxz_max) + '\t';
+      outstr += atos(bxy_max) + '\t' + atos(sexy_max) + '\t' + dtos(pxy_max) + '\t' + dtos(set_pval_smr) + '\t' +
+                (pdev > 0 ? dtos(pdev) : "NA") + '\t' + (nsnp > 0 ? atos(nsnp + 1) : "NA") + '\n';
+      if (fputs_checked(outstr.c_str(), smr)) {
+        printf("ERROR: in writing file %s .\n", smrfile.c_str());
+        exit(EXIT_FAILURE);
+      }
+      write_count++;
+    }
+  }
+
+  perf_timer.elapsed("read probenum finished");
+
+  long int calSMREnd = time(nullptr);
+  long int calSMRUsed = calSMREnd - calSMRStart;
+
+  std::cout << "cal smr computation time:" << calSMRUsed << std::endl;
+
+  std::cout << "\nMultiple-SNP SMR and HEIDI analyses completed.\nSMR and heterogeneity analysis results of "
+            << write_count << " sets have been saved in the file [" + smrfile + "]." << std::endl;
+  std::cout << "SNP sets included in multi-SNP SMR have been saved in the file [" + setlstfile + "]." << std::endl;
+  fclose(smr);
+  fclose(setlst);
+  fclose(glst);
+  free_gwas_data(&gdata);
+}
+}  // namespace SMRDATA
