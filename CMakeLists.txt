@@ -65,6 +65,26 @@ if(LINUX AND NOT OMP_LIBRARY)
     set(OMP_LIBRARY "/usr/lib/libgomp.so")
 endif()
 
+# On macOS, Apple Clang does not bundle OpenMP — use Homebrew's libomp
+if(APPLE)
+    execute_process(
+        COMMAND brew --prefix libomp
+        OUTPUT_VARIABLE HOMEBREW_LIBOMP_PREFIX
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(HOMEBREW_LIBOMP_PREFIX)
+        message(STATUS "Found Homebrew libomp at: ${HOMEBREW_LIBOMP_PREFIX}")
+        set(OpenMP_C_FLAGS    "-Xpreprocessor -fopenmp -I${HOMEBREW_LIBOMP_PREFIX}/include")
+        set(OpenMP_CXX_FLAGS  "-Xpreprocessor -fopenmp -I${HOMEBREW_LIBOMP_PREFIX}/include")
+        set(OpenMP_C_LIB_NAMES   "omp")
+        set(OpenMP_CXX_LIB_NAMES "omp")
+        set(OpenMP_omp_LIBRARY   "${HOMEBREW_LIBOMP_PREFIX}/lib/libomp.dylib")
+    else()
+        message(WARNING "libomp not found via Homebrew. Install with: brew install libomp")
+    endif()
+endif()
+
 include(cmake/SMRMKL.cmake)
 smr_configure_mkl(smr_use_mkl)
 
@@ -95,6 +115,18 @@ CPMAddPackage(
         "ZLIB_BUILD_EXAMPLES OFF"
 )
 CPMAddPackage(
+    NAME fmt
+    GITHUB_REPOSITORY fmtlib/fmt
+    GIT_TAG 12.1.0
+    EXCLUDE_FROM_ALL YES
+    SYSTEM YES
+    OPTIONS
+        "FMT_DOC OFF"
+        "FMT_TEST OFF"
+        "FMT_FUZZ OFF"
+        "FMT_CUDA_TEST OFF"
+)
+CPMAddPackage(
     NAME spdlog
     GITHUB_REPOSITORY gabime/spdlog
     VERSION 1.15.3
@@ -107,18 +139,6 @@ CPMAddPackage(
         "SPDLOG_BUILD_TESTS_HO OFF"
         "SPDLOG_BUILD_BENCH OFF"
         "SPDLOG_FMT_EXTERNAL ON"
-)
-CPMAddPackage(
-    NAME fmt
-    GITHUB_REPOSITORY fmtlib/fmt
-    GIT_TAG 12.1.0
-    EXCLUDE_FROM_ALL YES
-    SYSTEM YES
-    OPTIONS
-        "FMT_DOC OFF"
-        "FMT_TEST OFF"
-        "FMT_FUZZ OFF"
-        "FMT_CUDA_TEST OFF"
 )
 
 if(BUILD_WITH_MIMALLOC)
