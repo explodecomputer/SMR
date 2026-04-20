@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <sys/stat.h>
 
 #include <fmt/base.h>
 #include <spdlog/spdlog.h>
@@ -267,7 +268,158 @@ eqtlinfo->_esi_rs[eqtlinfo->_esi_include[i]] + "\"."); size = eqtlinfo->_incld_i
 
 }
 */
-void read_esifile(eqtlInfo* eqtlinfo, std::string esifile, bool prtscr) {
+// ─── Binary ESI cache (.besi) helpers ────────────────────────────────────────
+
+static const uint32_t BESI_MAGIC   = 0x49534542u;  // "BESI" little-endian
+static const uint32_t BESI_VERSION = 1u;
+
+// Returns the .besi cache path for a given .esi path.
+static std::string get_besi_path(const std::string& esifile) {
+  const std::string ext = ".esi";
+  if (esifile.size() > ext.size() &&
+      esifile.compare(esifile.size() - ext.size(), ext.size(), ext) == 0)
+    return esifile.substr(0, esifile.size() - ext.size()) + ".besi";
+  return esifile + ".besi";
+}
+
+// Write the populated eqtlInfo ESI fields to a binary cache file.
+void write_esifile_binary(eqtlInfo* eqtlinfo, const std::string& besifile) {
+  FILE* fp = fopen(besifile.c_str(), "wb");
+  if (!fp) {
+    fprintf(stderr, "WARNING: Cannot open [%s] for writing binary ESI cache. Skipping.\n",
+            besifile.c_str());
+    return;
+  }
+  uint32_t magic   = BESI_MAGIC;
+  uint32_t version = BESI_VERSION;
+  uint64_t snpNum  = eqtlinfo->_snpNum;
+  fwrite(&magic,   sizeof(uint32_t), 1, fp);
+  fwrite(&version, sizeof(uint32_t), 1, fp);
+  fwrite(&snpNum,  sizeof(uint64_t), 1, fp);
+
+  for (uint64_t i = 0; i < snpNum; i++) {
+    int32_t chr = (int32_t)eqtlinfo->_esi_chr[i];
+    int32_t gd  = (int32_t)eqtlinfo->_esi_gd[i];
+    int32_t bp  = (int32_t)eqtlinfo->_esi_bp[i];
+    float   frq = eqtlinfo->_esi_freq[i];
+    fwrite(&chr, sizeof(int32_t), 1, fp);
+    fwrite(&gd,  sizeof(int32_t), 1, fp);
+    fwrite(&bp,  sizeof(int32_t), 1, fp);
+    fwrite(&frq, sizeof(float),   1, fp);
+
+    const std::string& rs = eqtlinfo->_esi_rs[i];
+    uint16_t rs_len = (uint16_t)rs.size();
+    fwrite(&rs_len,    sizeof(uint16_t), 1,      fp);
+    fwrite(rs.c_str(), sizeof(char),     rs_len, fp);
+
+    const std::string& a1 = eqtlinfo->_esi_allele1[i];
+    uint8_t a1_len = (uint8_t)a1.size();
+    fwrite(&a1_len,    sizeof(uint8_t), 1,      fp);
+    fwrite(a1.c_str(), sizeof(char),    a1_len, fp);
+
+    const std::string& a2 = eqtlinfo->_esi_allele2[i];
+    uint8_t a2_len = (uint8_t)a2.size();
+    fwrite(&a2_len,    sizeof(uint8_t), 1,      fp);
+    fwrite(a2.c_str(), sizeof(char),    a2_len, fp);
+  }
+  fclose(fp);
+  printf("Binary ESI cache written to [%s].\n", besifile.c_str());
+}
+
+// Read ESI data from a previously written binary cache file.
+void read_esifile_binary(eqtlInfo* eqtlinfo, const std::string& besifile, bool prtscr) {
+  FILE* fp = fopen(besifile.c_str(), "rb");
+  if (!fp) throw("ERROR: Cannot open binary ESI cache [" + besifile + "] to read.");
+  if (prtscr) printf("Reading binary ESI cache from [%s].\n", besifile.c_str());
+  eqtlinfo->reset_esi();
+
+  uint32_t magic, version;
+  uint64_t snpNum;
+  if (fread(&magic,   sizeof(uint32_t), 1, fp) != 1 ||
+      fread(&version, sizeof(uint32_t), 1, fp) != 1 ||
+      fread(&snpNum,  sizeof(uint64_t), 1, fp) != 1) {
+    fclose(fp);
+    throw("ERROR: Binary ESI cache [" + besifile + "] is truncated or corrupt.");
+  }
+  if (magic != BESI_MAGIC) {
+    fclose(fp);
+    throw("ERROR: Binary ESI cache [" + besifile +
+          "] has invalid magic number. Please regenerate with --make-esi-binary.");
+  }
+  if (version != BESI_VERSION) {
+    fclose(fp);
+    throw("ERROR: Binary ESI cache [" + besifile +
+          "] has unsupported version. Please regenerate with --make-esi-binary.");
+  }
+
+  eqtlinfo->_esi_chr.reserve(snpNum);
+  eqtlinfo->_esi_rs.reserve(snpNum);
+  eqtlinfo->_esi_gd.reserve(snpNum);
+  eqtlinfo->_esi_bp.reserve(snpNum);
+  eqtlinfo->_esi_allele1.reserve(snpNum);
+  eqtlinfo->_esi_allele2.reserve(snpNum);
+  eqtlinfo->_esi_freq.reserve(snpNum);
+  eqtlinfo->_esi_include.reserve(snpNum);
+  eqtlinfo->_snp_name_map.reserve(snpNum);
+
+  // Buffer sized for the largest plausible allele or SNP name (MAX_SNP_NAME is 64)
+  char strbuf[65536];
+  for (uint64_t i = 0; i < snpNum; i++) {
+    int32_t chr, gd, bp;
+    float frq;
+    if (fread(&chr, sizeof(int32_t), 1, fp) != 1 ||
+        fread(&gd,  sizeof(int32_t), 1, fp) != 1 ||
+        fread(&bp,  sizeof(int32_t), 1, fp) != 1 ||
+        fread(&frq, sizeof(float),   1, fp) != 1) {
+      fclose(fp);
+      throw("ERROR: Binary ESI cache [" + besifile + "] is truncated at SNP record " +
+            std::to_string(i) + ".");
+    }
+    eqtlinfo->_esi_chr.push_back((int)chr);
+    eqtlinfo->_esi_gd.push_back((int)gd);
+    eqtlinfo->_esi_bp.push_back((int)bp);
+    eqtlinfo->_esi_freq.push_back(frq);
+
+    uint16_t rs_len;
+    if (fread(&rs_len, sizeof(uint16_t), 1,      fp) != 1 ||
+        fread(strbuf,  sizeof(char),     rs_len, fp) != rs_len) {
+      fclose(fp);
+      throw("ERROR: Binary ESI cache [" + besifile + "] is truncated reading SNP ID at index " +
+            std::to_string(i) + ".");
+    }
+    std::string rs(strbuf, rs_len);
+    eqtlinfo->_snp_name_map.emplace(rs, (int)i);
+    eqtlinfo->_esi_rs.push_back(std::move(rs));
+
+    uint8_t a1_len;
+    if (fread(&a1_len, sizeof(uint8_t), 1,      fp) != 1 ||
+        fread(strbuf,  sizeof(char),    a1_len, fp) != a1_len) {
+      fclose(fp);
+      throw("ERROR: Binary ESI cache [" + besifile + "] is truncated reading allele1 at index " +
+            std::to_string(i) + ".");
+    }
+    eqtlinfo->_esi_allele1.emplace_back(strbuf, a1_len);
+
+    uint8_t a2_len;
+    if (fread(&a2_len, sizeof(uint8_t), 1,      fp) != 1 ||
+        fread(strbuf,  sizeof(char),    a2_len, fp) != a2_len) {
+      fclose(fp);
+      throw("ERROR: Binary ESI cache [" + besifile + "] is truncated reading allele2 at index " +
+            std::to_string(i) + ".");
+    }
+    eqtlinfo->_esi_allele2.emplace_back(strbuf, a2_len);
+
+    eqtlinfo->_esi_include.push_back((int)i);
+  }
+  fclose(fp);
+  eqtlinfo->_snpNum = snpNum;
+  if (prtscr)
+    printf("%llu SNPs loaded from binary ESI cache [%s].\n",
+           (unsigned long long)snpNum, besifile.c_str());
+}
+
+// Internal text-reading implementation (used by read_esifile and make_esi_binary).
+static void read_esifile_text(eqtlInfo* eqtlinfo, const std::string& esifile, bool prtscr) {
   std::ifstream esi(esifile.c_str());
   if (!esi.is_open()) throw("ERROR: can not open the file [" + esifile + "] to read.");
   if (prtscr) std::cout << "Reading eQTL SNP information from [" + esifile + "]." << std::endl;
@@ -364,6 +516,30 @@ void read_esifile(eqtlInfo* eqtlinfo, std::string esifile, bool prtscr) {
   eqtlinfo->_snpNum = lineNum;
   if (prtscr) std::cout << eqtlinfo->_snpNum << " SNPs to be included from [" + esifile + "]." << std::endl;
   esi.close();
+}
+
+// Public dispatcher: uses binary cache when available and up-to-date.
+void read_esifile(eqtlInfo* eqtlinfo, std::string esifile, bool prtscr) {
+  std::string besifile = get_besi_path(esifile);
+  struct stat esi_st, besi_st;
+  if (stat(besifile.c_str(), &besi_st) == 0 && stat(esifile.c_str(), &esi_st) == 0) {
+    if (besi_st.st_mtime >= esi_st.st_mtime) {
+      read_esifile_binary(eqtlinfo, besifile, prtscr);
+      return;
+    }
+  }
+  read_esifile_text(eqtlinfo, esifile, prtscr);
+}
+
+// Create a binary cache (.besi) from the text .esi file of the given dataset prefix.
+void make_esi_binary(char* eqtlFileName) {
+  if (eqtlFileName == nullptr)
+    throw std::string("ERROR: --make-esi-binary requires --beqtl-summary to specify the dataset prefix.");
+  std::string esifile  = std::string(eqtlFileName) + ".esi";
+  std::string besifile = get_besi_path(esifile);
+  eqtlInfo eqtlinfo;
+  read_esifile_text(&eqtlinfo, esifile, true);
+  write_esifile_binary(&eqtlinfo, besifile);
 }
 
 // read esifile rows which chr field equal param chr

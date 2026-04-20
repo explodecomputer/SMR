@@ -43,6 +43,7 @@ static inline void FLAGS_VALID_CK(int option_num, char* option_str[]) {
                         "--peqtl-heidi",
                         "--heidi-min-m",
                         "--make-besd",
+                        "--make-esi-binary",
                         "--out",
                         "--peqtl-smr",
                         "--smr",

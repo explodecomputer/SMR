@@ -281,6 +281,9 @@ void read_famfile(bInfo* bdata, std::string famfile);
 void read_bedfile(bInfo* bdata, std::string bedfile);
 void read_gwas_data(gwasData* gdata, char* gwasFileName, bool enableGwasComments = false);
 void read_esifile(eqtlInfo* eqtlinfo, std::string esifile, bool prtscr = true);
+void read_esifile_binary(eqtlInfo* eqtlinfo, const std::string& besifile, bool prtscr = true);
+void write_esifile_binary(eqtlInfo* eqtlinfo, const std::string& besifile);
+void make_esi_binary(char* eqtlFileName);
 void read_esifile_by_chr(eqtlInfo* eqtlinfo, std::string esifile, int snpchr, bool prtscr = true);
 
 void read_epifile(eqtlInfo* eqtlinfo, std::string epifile, bool prtscr = true);

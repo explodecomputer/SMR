@@ -123,6 +123,7 @@ void option(int option_num, char* option_str[]) {
 
   // for data management
   bool make_besd_flag = false;
+  bool make_esi_binary_flag = false;
   char* problstName = nullptr;
   char* eproblstName = nullptr;
   char* oproblstName = nullptr;
@@ -408,6 +409,9 @@ void option(int option_num, char* option_str[]) {
     } else if (strcmp(option_str[i], "--make-besd") == 0) {
       make_besd_flag = true;
       std::cout << "--make-besd " << std::endl;
+    } else if (strcmp(option_str[i], "--make-esi-binary") == 0) {
+      make_esi_binary_flag = true;
+      std::cout << "--make-esi-binary " << std::endl;
     } else if (0 == strcmp(option_str[i], "--out")) {
       outFileName = option_str[++i];
       if (outFileName != nullptr && has_prefix(outFileName, "--")) {
@@ -1018,6 +1022,9 @@ void option(int option_num, char* option_str[]) {
          trans_itvl: default is 1000kbp.
          addn: default is -9.
    */
+  else if (make_esi_binary_flag)
+    make_esi_binary(eqtlFileName);
+
   else if (make_besd_flag && queryfileflg)
     make_besd_byQfile(queryFileName, outFileName, save_dense_flag, cis_itvl, trans_itvl, transThres, restThres, addn);
 
